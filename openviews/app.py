@@ -139,6 +139,8 @@ class MainWindow(QMainWindow):
         estimate = self.menuBar().addMenu("Estimar")
         self.action(estimate, "MQO...", self.ols_dialog)
         self.action(estimate, "Teste ADF...", self.adf_dialog)
+        self.action(estimate, "Cointegração (Engle-Granger)...", self.coint_dialog)
+        self.action(estimate, "ARIMA (com previsão)...", self.arima_dialog)
 
         help_menu = self.menuBar().addMenu("Ajuda")
         self.action(help_menu, "Comandos", lambda: self.execute("help"), "F1")
@@ -239,9 +241,16 @@ class MainWindow(QMainWindow):
         names = self.selected()
         values = ask(self, "Mínimos Quadrados", [
             ("Variável dependente", names[0] if names else ""),
-            ("Regressores", " ".join(["c"] + names[1:]))])
+            ("Regressores", " ".join(["c"] + names[1:])),
+            ("Erros padrão (padrao, white ou nw)", "padrao")])
         if values:
-            self.execute(f"ls {values[0]} {values[1]}")
+            flag = ""
+            opt = values[2].lower()
+            if opt == "white":
+                flag = " --white"
+            elif opt in ("nw", "hac"):
+                flag = " --nw"
+            self.execute(f"ls {values[0]} {values[1]}{flag}")
 
     def adf_dialog(self):
         names = self.selected()
@@ -249,6 +258,24 @@ class MainWindow(QMainWindow):
                                         ("n, c ou ct", "c")])
         if values:
             self.execute(f"adf {values[0]} {values[1]}")
+
+    def coint_dialog(self):
+        names = self.selected()
+        values = ask(self, "Cointegração (Engle-Granger)", [
+            ("Séries (y x1 x2 ...)", " ".join(names)),
+            ("c ou ct", "c")])
+        if values and values[0]:
+            self.execute(f"coint {values[0]} {values[1] or 'c'}")
+
+    def arima_dialog(self):
+        names = self.selected()
+        values = ask(self, "ARIMA com previsão", [
+            ("Série", names[0] if names else ""),
+            ("Ordem (p d q)", "1 0 1"),
+            ("Passos de previsão", "12")])
+        if values and values[0] and values[1]:
+            h = values[2] or "12"
+            self.execute(f"arima {values[0]} {values[1]} {h}")
 
     def run_command(self):
         text = self.command.text().strip()

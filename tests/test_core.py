@@ -24,6 +24,13 @@ def test_ols_matches_matrix_formula(df):
     np.testing.assert_allclose(res.bse, se)
 
 
+def test_robust_ols(df):
+    out_w = engine.run(df, "ls y c x z --white")[2]
+    assert "White (HC1)" in out_w
+    out_nw = engine.run(df, "ls y c x z --nw")[2]
+    assert "Newey-West (HAC" in out_nw
+
+
 def test_lags_and_functions(df):
     assert evaluate("x(-1)", df).iloc[1] == df.x.iloc[0]
     np.testing.assert_allclose(evaluate("dlog(x)", df).iloc[1:], np.diff(np.log(df.x)))
@@ -42,6 +49,25 @@ def test_commands(df):
     assert "w" in engine.run(df, "genr w = x^2")[2].columns
     with pytest.raises(ValueError):
         engine.run(df, "ls y c x x")
+
+
+def test_coint(df):
+    out = engine.run(df, "coint y x z")[2]
+    assert "Engle-Granger" in out
+    assert "p-valor (MacKinnon)" in out
+    out_ct = engine.run(df, "coint y x z ct")[2]
+    assert "constante e tendência" in out_ct
+    with pytest.raises(ValueError):
+        engine.run(df, "coint y")
+
+
+def test_arima(df):
+    out = engine.run(df, "arima y 1 0 1 6")[2]
+    assert "ARIMA(1,0,1)" in out
+    assert "Previsão (6 passos à frente, IC 95%)" in out
+    assert "t+6" in out
+    with pytest.raises(ValueError):
+        engine.run(df, "arima y 1 0")
 
 
 def test_brazilian_csv(tmp_path):
