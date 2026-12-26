@@ -1,94 +1,555 @@
-"""Interpreta os comandos digitados. Não depende da interface."""
-import re
+"""Motor de comandos e estimação econométrica."""
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.api import VAR
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.stattools import acf, adfuller, coint, grangercausalitytests, pacf
 
-from . import models
-from .expr import evaluate, split_terms
+HELP_TEXT = """Comandos disponíveis:
 
-HELP = """Comandos do OpenViews
-
-  ls y c x1 x2          regressão por MQO (c = constante)
-    opções: --white (erros robustos HC1) ou --nw (Newey-West/HAC)
-  genr z = log(x)       cria uma série
-  adf x [n|c|ct]        teste de raiz unitária
-  coint y x1 [x2 ...]   teste de cointegração (Engle-Granger)
-  arima y p d q [h]     modelo ARIMA(p,d,q) com previsão de h passos
-  stats x y             estatísticas descritivas
-  corr x y z            matriz de correlação
-  plot x y              gráfico de linha
-  scat x y              dispersão (x no eixo horizontal)
-  help                  esta ajuda
-
-Nas expressões: + - * / ^, log( ), exp( ), sqrt( ), abs( ), d( ), dlog( ), x(-1)
-Exemplo: arima ipca 1 0 1 12
+  stats y1 y2 ...               Estatísticas descritivas
+  corr y1 y2 ...                Matriz de correlação
+  plot y1 y2 ...                Gráfico de linha
+  scat x y                      Gráfico de dispersão (2 séries)
+  genr nova = expressao         Cria/atualiza uma série (ex.: genr d_ipca = ipca.diff())
+  ls y [c] x1 x2 [--white|--nw] Mínimos Quadrados Ordinários (HC1 ou Newey-West)
+  adf y [n|c|ct]                Teste de raiz unitária Augmented Dickey-Fuller
+  coint y x1 x2 ... [c|ct]      Teste de cointegração de Engle-Granger
+  arima y p d q [h]             Estima ARIMA(p,d,q) e gera previsão h passos (IC 95%)
+  correl y [lags]               Correlograma ACF/PACF + tabela Ljung-Box
+  var y1 y2 ... [lags]          Estima VAR (sem lags = seleção automática pelo AIC)
+  irf y1 y2 ... [lags] [h]      Função Impulso-Resposta do VAR (tabela + gráfico)
+  fevd y1 y2 ... [lags] [h]     Decomposição da Variância do Erro de Previsão (VAR)
+  granger y x [maxlag]          Teste de Causalidade de Granger (x causa y?)
+  help                          Mostra esta ajuda
 """
 
 
+def _require_df(df):
+    if df is None or df.empty:
+        raise ValueError("Nenhuma base carregada. Abra um arquivo ou importe uma série.")
+
+
+def _require_cols(df, names):
+    missing = [n for n in names if n not in df.columns]
+    if missing:
+        raise ValueError(f"Série(s) não encontrada(s): {', '.join(missing)}")
+
+
+def _fit_var_helper(df, names, lags=None):
+    if len(names) < 2:
+        raise ValueError("O modelo VAR precisa de pelo menos 2 séries.")
+    _require_cols(df, names)
+    sub = df[names].dropna()
+    if len(sub) < len(names) * 3 + 5:
+        raise ValueError("Poucas observações válidas para estimar o VAR.")
+    model = VAR(sub)
+    maxlags = min(8, max(1, (len(sub) - len(names) - 2) // (len(names) + 1)))
+    order = model.select_order(maxlags=maxlags)
+    if lags is None:
+        lags = int(order.aic) if order.aic >= 1 else 1
+    elif lags < 1:
+        raise ValueError("O número de defasagens precisa ser pelo menos 1.")
+    elif lags > maxlags:
+        raise ValueError(f"Com {len(sub)} observações, use no máximo {maxlags} defasagens.")
+    res = model.fit(lags)
+    return res, order, maxlags, lags
+
+
+def _stats(df, args):
+    names = args or list(df.columns)
+    _require_cols(df, names)
+    desc = df[names].describe().T
+    desc["missing"] = df[names].isna().sum()
+    return "text", "Estatísticas", desc.to_string(float_format=lambda v: f"{v:.4f}")
+
+
+def _corr(df, args):
+    names = args or list(df.columns)
+    if len(names) < 2:
+        raise ValueError("Informe pelo menos 2 séries para calcular a correlação.")
+    _require_cols(df, names)
+    mat = df[names].corr()
+    return "text", "Correlação", mat.to_string(float_format=lambda v: f"{v:.4f}")
+
+
+def _plot(df, args):
+    if not args:
+        raise ValueError("Uso: plot y1 [y2 ...]")
+    _require_cols(df, args)
+    title = "Gráfico" if len(args) == 1 else f"Gráfico ({len(args)})"
+    return "line", title, [df[n] for n in args]
+
+
+def _scat(df, args):
+    if len(args) != 2:
+        raise ValueError("Uso: scat x y")
+    _require_cols(df, args)
+    sub = df[args].dropna()
+    return "scat", f"Dispersão {args[0]} x {args[1]}", (sub[args[0]], sub[args[1]])
+
+
+def _genr(df, expr_str):
+    if "=" not in expr_str:
+        raise ValueError("Uso: genr nova_serie = expressao")
+    left, right = expr_str.split("=", 1)
+    name = left.strip()
+    formula = right.strip()
+    if not name:
+        raise ValueError("Informe o nome da nova série antes de '='.")
+    out = df.copy()
+    env = {col: out[col] for col in out.columns}
+    env.update({"np": np, "pd": pd, "log": np.log, "exp": np.exp, "sqrt": np.sqrt, "abs": np.abs})
+    result = eval(formula, {"__builtins__": {}}, env)
+    out[name] = result if isinstance(result, pd.Series) else pd.Series(result, index=out.index)
+    return "data", name, out
+
+
+def _ols(df, args):
+    cov_type = "nonrobust"
+    cov_kwds = None
+    clean_args = []
+    for tok in args:
+        low = tok.lower()
+        if low == "--white":
+            cov_type = "HC1"
+        elif low in ("--nw", "--hac"):
+            cov_type = "HAC"
+            cov_kwds = {"maxlags": 4}
+        else:
+            clean_args.append(tok)
+
+    if len(clean_args) < 2:
+        raise ValueError("Uso: ls y [c] x1 x2 ... [--white|--nw]")
+
+    dep = clean_args[0]
+    regs = clean_args[1:]
+    has_const = False
+    x_names = []
+    for r in regs:
+        if r.lower() in ("c", "const"):
+            has_const = True
+        else:
+            x_names.append(r)
+
+    _require_cols(df, [dep] + x_names)
+    sub = df[[dep] + x_names].dropna()
+    if len(sub) < len(x_names) + (2 if has_const else 1):
+        raise ValueError("Poucas observações válidas para estimar o modelo.")
+
+    y = sub[dep]
+    X = sub[x_names] if x_names else pd.DataFrame(index=sub.index)
+    if has_const:
+        X = sm.add_constant(X, has_constant="add")
+
+    model = sm.OLS(y, X)
+    res = model.fit(cov_type=cov_type, cov_kwds=cov_kwds) if cov_kwds else model.fit(cov_type=cov_type)
+    label = f"MQO {dep}"
+    if cov_type == "HC1":
+        label += " (White)"
+    elif cov_type == "HAC":
+        label += " (NW)"
+    return "text", label, res.summary().as_text()
+
+
+def _adf(df, args):
+    if not args:
+        raise ValueError("Uso: adf serie [n|c|ct]")
+    name = args[0]
+    _require_cols(df, [name])
+    reg = args[1].lower() if len(args) > 1 else "c"
+    if reg not in ("n", "c", "ct"):
+        raise ValueError("Especificação inválida para ADF. Use: n, c ou ct.")
+    series = df[name].dropna()
+    if len(series) < 10:
+        raise ValueError("Poucas observações válidas para o teste ADF.")
+    stat, pvalue, usedlag, nobs, crit, _ = adfuller(series, regression=reg, autolag="AIC")
+    lines = [
+        f"Teste ADF — {name} (regressão: {reg})",
+        "-" * 44,
+        f"Estatística t:      {stat:.4f}",
+        f"p-valor:            {pvalue:.4f}",
+        f"Defasagens (AIC):   {usedlag}",
+        f"Observações:        {nobs}",
+        "",
+        "Valores críticos:",
+    ]
+    for k, v in crit.items():
+        lines.append(f"  {k:>4}: {v:.4f}")
+    return "text", f"ADF {name}", "\n".join(lines)
+
+
+def _coint(df, args):
+    if len(args) < 2:
+        raise ValueError("Uso: coint y x1 [x2 ...] [c|ct]")
+    trend = "c"
+    if args[-1].lower() in ("c", "ct"):
+        trend = args[-1].lower()
+        names = args[:-1]
+    else:
+        names = args
+    if len(names) < 2:
+        raise ValueError("Informe pelo menos 2 séries para o teste de cointegração.")
+    _require_cols(df, names)
+    sub = df[names].dropna()
+    if len(sub) < 15:
+        raise ValueError("Poucas observações válidas para cointegração.")
+    stat, pvalue, crit = coint(sub[names[0]], sub[names[1:]], trend=trend)
+    lines = [
+        f"Teste de Cointegração Engle-Granger (trend: {trend})",
+        f"Variáveis: {', '.join(names)}",
+        "-" * 50,
+        f"Estatística t:      {stat:.4f}",
+        f"p-valor:            {pvalue:.4f}",
+        "",
+        "Valores críticos:",
+        f"   1%: {crit[0]:.4f}",
+        f"   5%: {crit[1]:.4f}",
+        f"  10%: {crit[2]:.4f}",
+    ]
+    return "text", f"Coint {names[0]}", "\n".join(lines)
+
+
+def _arima(df, args):
+    if len(args) < 4:
+        raise ValueError("Uso: arima serie p d q [passos]")
+    name = args[0]
+    _require_cols(df, [name])
+    try:
+        p, d, q = int(args[1]), int(args[2]), int(args[3])
+        steps = int(args[4]) if len(args) > 4 else 12
+    except ValueError:
+        raise ValueError("p, d, q e passos precisam ser números inteiros.")
+    if steps < 1:
+        raise ValueError("O número de passos de previsão deve ser >= 1.")
+
+    series = df[name].dropna()
+    if len(series) < max(p, d, q) + 10:
+        raise ValueError("Poucas observações válidas para estimar o ARIMA.")
+
+    model = ARIMA(series, order=(p, d, q))
+    res = model.fit()
+    fc = res.get_forecast(steps=steps)
+    mean = fc.predicted_mean
+    ci = fc.conf_int(alpha=0.05)
+    lower, upper = ci.iloc[:, 0], ci.iloc[:, 1]
+
+    if isinstance(series.index, pd.DatetimeIndex):
+        freq = pd.infer_freq(series.index)
+        if freq:
+            future_idx = pd.date_range(series.index[-1], periods=steps + 1, freq=freq)[1:]
+            mean.index = lower.index = upper.index = future_idx
+    else:
+        future_idx = pd.RangeIndex(start=series.index[-1] + 1, stop=series.index[-1] + 1 + steps)
+        mean.index = lower.index = upper.index = future_idx
+
+    fc_table = pd.DataFrame({
+        "Previsão": mean,
+        "IC 95% Inf": lower,
+        "IC 95% Sup": upper,
+    })
+    text = (
+        f"{res.summary().as_text()}\n\n"
+        f"Previsão ({steps} passos — IC 95%)\n"
+        f"{'-' * 48}\n"
+        f"{fc_table.to_string(float_format=lambda v: f'{v:.4f}')}"
+    )
+    plot_data = {
+        "name": name,
+        "order": (p, d, q),
+        "hist": series,
+        "mean": mean,
+        "lower": lower,
+        "upper": upper,
+    }
+    return "forecast", f"ARIMA({p},{d},{q}) {name}", (text, plot_data)
+
+
+def _correl(df, args):
+    if not args:
+        raise ValueError("Uso: correl serie [defasagens]")
+    name = args[0]
+    _require_cols(df, [name])
+    nlags = int(args[1]) if len(args) > 1 else 20
+    if nlags < 1:
+        raise ValueError("O número de defasagens precisa ser >= 1.")
+
+    series = df[name].dropna()
+    nlags = min(nlags, max(1, len(series) // 2 - 1))
+    acf_vals = acf(series, nlags=nlags, fft=False)[1:]
+    pacf_vals = pacf(series, nlags=nlags, method="ywm")[1:]
+    lb = acorr_ljungbox(series, lags=nlags, return_df=True)
+    ci = 1.96 / np.sqrt(len(series))
+
+    lines = [
+        f"Correlograma — {name} ({len(series)} obs.)",
+        f"Banda de confiança 95%: ±{ci:.4f}",
+        "",
+        f"{'Lag':>4} {'ACF':>10} {'PACF':>10} {'Q-Stat':>12} {'Prob':>10}",
+        "-" * 50,
+    ]
+    for i in range(nlags):
+        lines.append(
+            f"{i + 1:>4} {acf_vals[i]:>10.4f} {pacf_vals[i]:>10.4f} "
+            f"{lb['lb_stat'].iloc[i]:>12.4f} {lb['lb_pvalue'].iloc[i]:>10.4f}"
+        )
+
+    plot_data = {
+        "name": name,
+        "lags": np.arange(1, nlags + 1),
+        "acf": acf_vals,
+        "pacf": pacf_vals,
+        "ci": ci,
+    }
+    return "correl", f"Correlograma {name}", ("\n".join(lines), plot_data)
+
+
+def _var(df, args):
+    if len(args) < 2:
+        raise ValueError("Uso: var y1 y2 [y3 ...] [defasagens]")
+
+    lags = None
+    if args[-1].isdigit():
+        lags = int(args[-1])
+        names = args[:-1]
+    else:
+        names = args
+
+    res, order, maxlags, lags = _fit_var_helper(df, names, lags)
+
+    lines = [
+        f"Vector Autoregression Estimates (VAR({lags}))",
+        f"Observações incluídas: {res.nobs}",
+        "",
+        "VAR Lag Order Selection Criteria",
+        f"{'Lag':>4} {'AIC':>12} {'BIC/SC':>12} {'HQIC':>12} {'FPE':>12}",
+        "-" * 56,
+    ]
+    for lag in range(maxlags + 1):
+        aic_v = order.ics["aic"][lag]
+        bic_v = order.ics["bic"][lag]
+        hq_v = order.ics["hqic"][lag]
+        fpe_v = order.ics["fpe"][lag]
+        aic_s = f"{aic_v:.4f}{'*' if lag == order.aic else ' '}"
+        bic_s = f"{bic_v:.4f}{'*' if lag == order.bic else ' '}"
+        hq_s = f"{hq_v:.4f}{'*' if lag == order.hqic else ' '}"
+        fpe_s = f"{fpe_v:.4e}{'*' if lag == order.fpe else ' '}"
+        lines.append(f"{lag:>4} {aic_s:>12} {bic_s:>12} {hq_s:>12} {fpe_s:>12}")
+
+    lines.append("")
+    lines.append(f"* indica o menor valor pelo critério. Estimado com {lags} defasagem(ns).")
+    lines.append("")
+
+    col_w = max(14, max(len(n) for n in names) + 2)
+    header = f"{'':<18}" + "".join(f"{n:>{col_w}}" for n in names)
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    params = res.params
+    bse = res.stderr
+    tvals = res.tvalues
+
+    for row in params.index:
+        lines.append(f"{row:<18}" + "".join(f"{params.loc[row, n]:>{col_w}.6f}" for n in names))
+        lines.append(f"{'':<18}" + "".join(f"{f'({bse.loc[row, n]:.5f})':>{col_w}}" for n in names))
+        lines.append(f"{'':<18}" + "".join(f"{f'[{tvals.loc[row, n]:.3f}]':>{col_w}}" for n in names))
+        lines.append("")
+
+    # Estatísticas por equação (estilo EViews)
+    lines.append("-" * len(header))
+    y_actual = res.endog[lags:]
+    resid = res.resid.values
+    nobs = res.nobs
+    k_eq = params.shape[0]
+    r2_list, adj_r2_list, ssr_list, se_list, f_list = [], [], [], [], []
+    for j in range(len(names)):
+        yj = y_actual[:, j]
+        ej = resid[:, j]
+        ssr = float(np.sum(ej ** 2))
+        tss = float(np.sum((yj - np.mean(yj)) ** 2))
+        r2 = 1.0 - (ssr / tss) if tss > 0 else np.nan
+        df_resid = nobs - k_eq
+        adj_r2 = 1.0 - (1.0 - r2) * (nobs - 1) / df_resid if df_resid > 0 else np.nan
+        se_eq = np.sqrt(ssr / df_resid) if df_resid > 0 else np.nan
+        df_model = k_eq - 1
+        f_stat = ((tss - ssr) / df_model) / (ssr / df_resid) if (df_model > 0 and df_resid > 0 and ssr > 0) else np.nan
+        r2_list.append(r2)
+        adj_r2_list.append(adj_r2)
+        ssr_list.append(ssr)
+        se_list.append(se_eq)
+        f_list.append(f_stat)
+
+    lines.append(f"{'R-squared':<18}" + "".join(f"{v:>{col_w}.6f}" for v in r2_list))
+    lines.append(f"{'Adj. R-squared':<18}" + "".join(f"{v:>{col_w}.6f}" for v in adj_r2_list))
+    lines.append(f"{'Sum sq. resids':<18}" + "".join(f"{v:>{col_w}.4f}" for v in ssr_list))
+    lines.append(f"{'S.E. equation':<18}" + "".join(f"{v:>{col_w}.6f}" for v in se_list))
+    lines.append(f"{'F-statistic':<18}" + "".join(f"{v:>{col_w}.4f}" for v in f_list))
+    lines.append("-" * len(header))
+    lines.append(f"Log Likelihood: {res.llf:.4f}")
+    lines.append(f"AIC:            {res.aic:.6f}")
+    lines.append(f"BIC/SC:         {res.bic:.6f}")
+    lines.append(f"HQIC:           {res.hqic:.6f}")
+    lines.append(f"FPE:            {res.fpe:.6e}")
+
+    return "text", f"VAR({lags})", "\n".join(lines)
+
+
+def _parse_var_nums(args):
+    """Separa nomes das séries e até 2 inteiros finais (lags, periodos)."""
+    nums = []
+    idx = len(args)
+    while idx > 0 and args[idx - 1].isdigit():
+        nums.append(int(args[idx - 1]))
+        idx -= 1
+    nums.reverse()
+    names = args[:idx]
+    if len(nums) == 0:
+        lags, periods = None, 10
+    elif len(nums) == 1:
+        lags, periods = nums[0], 10
+    else:
+        lags, periods = nums[-2], nums[-1]
+    return names, lags, periods
+
+
+def _irf(df, args):
+    if len(args) < 2:
+        raise ValueError("Uso: irf y1 y2 [y3 ...] [lags] [periodos]")
+    names, lags, periods = _parse_var_nums(args)
+    if periods < 1:
+        raise ValueError("O número de períodos da IRF precisa ser >= 1.")
+
+    res, _, _, lags = _fit_var_helper(df, names, lags)
+    irf_res = res.irf(periods)
+    vals = irf_res.irfs
+    lower, upper = irf_res.errband_mc(orth=False, repl=200, signif=0.05)
+
+    lines = [
+        f"Função Impulso-Resposta (IRF) — VAR({lags})",
+        f"Horizonte: {periods} períodos (banda de confiança 95%)",
+        "",
+    ]
+    for j, shock in enumerate(names):
+        lines.append(f"Resposta a um choque em: {shock}")
+        header = f"{'Per.':>4}" + "".join(f"{resp:>14}" for resp in names)
+        lines.append(header)
+        lines.append("-" * len(header))
+        for h in range(periods + 1):
+            row = f"{h:>4}" + "".join(f"{vals[h, i, j]:>14.6f}" for i in range(len(names)))
+            lines.append(row)
+        lines.append("")
+
+    plot_data = {
+        "names": names,
+        "periods": np.arange(periods + 1),
+        "irfs": vals,
+        "lower": lower,
+        "upper": upper,
+        "lags": lags,
+    }
+    return "irf", f"IRF VAR({lags})", ("\n".join(lines), plot_data)
+
+
+def _fevd(df, args):
+    if len(args) < 2:
+        raise ValueError("Uso: fevd y1 y2 [y3 ...] [lags] [periodos]")
+    names, lags, periods = _parse_var_nums(args)
+    if periods < 1:
+        raise ValueError("O número de períodos da FEVD precisa ser >= 1.")
+
+    res, _, _, lags = _fit_var_helper(df, names, lags)
+    fevd_res = res.fevd(periods)
+    decomp = fevd_res.decomp
+
+    lines = [
+        f"Decomposição da Variância do Erro de Previsão (FEVD) — VAR({lags})",
+        f"Horizonte: {periods} períodos (em %)",
+        "",
+    ]
+    for i, target in enumerate(names):
+        lines.append(f"Variância de: {target}")
+        header = f"{'Per.':>4}" + "".join(f"{src:>12}" for src in names)
+        lines.append(header)
+        lines.append("-" * len(header))
+        for h in range(periods):
+            row = f"{h + 1:>4}" + "".join(f"{decomp[i, h, j] * 100:>11.2f}%" for j in range(len(names)))
+            lines.append(row)
+        lines.append("")
+
+    return "text", f"FEVD VAR({lags})", "\n".join(lines)
+
+
+def _granger(df, args):
+    if len(args) < 2:
+        raise ValueError("Uso: granger y x [maxlag]")
+    y_name, x_name = args[0], args[1]
+    _require_cols(df, [y_name, x_name])
+    maxlag = int(args[2]) if len(args) > 2 else 4
+    if maxlag < 1:
+        raise ValueError("maxlag precisa ser >= 1.")
+
+    sub = df[[y_name, x_name]].dropna()
+    if len(sub) < maxlag * 3 + 5:
+        raise ValueError("Poucas observações válidas para o teste de Granger.")
+
+    result = grangercausalitytests(sub[[y_name, x_name]], maxlag=maxlag)
+    lines = [
+        f"Teste de Causalidade de Granger",
+        f"H0: {x_name} NÃO Granger-causa {y_name}",
+        "",
+        f"{'Lag':>4} {'F-Stat':>12} {'p-valor':>12} {'Decisão (5%)':>16}",
+        "-" * 48,
+    ]
+    for lag in range(1, maxlag + 1):
+        f_stat, p_val, _, _ = result[lag][0]["ssr_ftest"]
+        decision = "Rejeita H0" if p_val < 0.05 else "Não rejeita"
+        lines.append(f"{lag:>4} {f_stat:>12.4f} {p_val:>12.4f} {decision:>16}")
+
+    return "text", f"Granger {x_name}->{y_name}", "\n".join(lines)
+
+
 def run(df, line):
-    """Devolve (tipo, título, conteúdo). tipo: text, plot, scat ou data."""
     line = line.strip()
     if not line:
         raise ValueError("Digite um comando.")
-    command, _, rest = line.partition(" ")
-    command = command.lower()
-    if command == "help":
-        return "text", "Ajuda", HELP
-    if df is None:
-        raise ValueError("Abra um arquivo de dados primeiro.")
-    if command == "genr":
-        match = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*=\s*(.+)", rest)
-        if not match:
-            raise ValueError("Use: genr nome = expressão")
-        name = match.group(1).lower()
-        if name in {"c", "log", "exp", "sqrt", "abs", "d", "dlog"}:
-            raise ValueError(f"'{name}' é um nome reservado.")
-        new = df.copy()
-        new[name] = evaluate(match.group(2), df)
-        return "data", name, new
-    terms = split_terms(rest)
-    if command == "ls":
-        cov = "ols"
-        cleaned = []
-        for t in terms:
-            low = t.lower()
-            if low == "--white":
-                cov = "white"
-            elif low in ("--nw", "--hac"):
-                cov = "nw"
-            else:
-                cleaned.append(t)
-        text, _ = models.ols_report(df, cleaned, cov=cov)
-        suffix = {"ols": "", "white": " (White)", "nw": " (NW)"}[cov]
-        return "text", "MQO " + (cleaned[0] if cleaned else "") + suffix, text
-    if command == "adf":
-        if not 1 <= len(terms) <= 2:
-            raise ValueError("Use: adf x [n|c|ct]")
-        return "text", "ADF " + terms[0], models.adf_report(df, *terms)
-    if command == "coint":
-        trend = "c"
-        if terms and terms[-1].lower() in ("c", "ct"):
-            trend = terms.pop().lower()
-        if len(terms) < 2:
-            raise ValueError("Use: coint y x1 [x2 ...] [c|ct]")
-        return "text", "Coint " + terms[0], models.coint_report(df, terms, trend)
-    if command == "arima":
-        if not 4 <= len(terms) <= 5:
-            raise ValueError("Use: arima y p d q [horizonte]")
-        try:
-            p, d, q = int(terms[1]), int(terms[2]), int(terms[3])
-            h = int(terms[4]) if len(terms) == 5 else 12
-        except ValueError:
-            raise ValueError("Os parâmetros p, d, q e horizonte devem ser números inteiros.")
-        text, _ = models.arima_report(df, terms[0], p, d, q, horizon=h)
-        return "text", f"ARIMA({p},{d},{q}) {terms[0]}", text
-    if command == "stats":
-        return "text", "Estatísticas", models.stats_report(df, terms)
-    if command == "corr":
-        return "text", "Correlação", models.corr_report(df, terms)
-    if command in ("plot", "scat"):
-        if command == "scat" and len(terms) != 2:
-            raise ValueError("Use: scat x y")
-        if not terms:
-            raise ValueError("Use: plot x [y ...]")
-        series = [evaluate(t, df).rename(t) for t in terms]
-        return command, ("Dispersão" if command == "scat" else "Gráfico"), series
-    raise ValueError(f"Comando desconhecido: {command}. Digite help.")
+    parts = line.split()
+    cmd = parts[0].lower()
+    args = parts[1:]
+
+    if cmd == "help":
+        return "text", "Ajuda", HELP_TEXT
+
+    _require_df(df)
+
+    if cmd == "stats":
+        return _stats(df, args)
+    if cmd == "corr":
+        return _corr(df, args)
+    if cmd == "plot":
+        return _plot(df, args)
+    if cmd == "scat":
+        return _scat(df, args)
+    if cmd == "genr":
+        return _genr(df, line[len(parts[0]):].strip())
+    if cmd == "ls":
+        return _ols(df, args)
+    if cmd == "adf":
+        return _adf(df, args)
+    if cmd == "coint":
+        return _coint(df, args)
+    if cmd == "arima":
+        return _arima(df, args)
+    if cmd == "correl":
+        return _correl(df, args)
+    if cmd == "var":
+        return _var(df, args)
+    if cmd == "irf":
+        return _irf(df, args)
+    if cmd == "fevd":
+        return _fevd(df, args)
+    if cmd == "granger":
+        return _granger(df, args)
+
+    raise ValueError(f"Comando desconhecido: '{cmd}'. Digite help para ver a lista.")

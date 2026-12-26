@@ -5,13 +5,102 @@ import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from PySide6.QtCore import QAbstractTableModel, Qt
-from PySide6.QtGui import QAction, QFont, QFontDatabase, QKeySequence
+from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QLineEdit, QListWidget, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QSplitter, QTableView, QTabWidget,
+                               QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QMainWindow, QMessageBox, QPlainTextEdit,
+                               QPushButton, QSplitter, QTableView, QTabWidget, QToolBar,
                                QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__, data, engine
+
+STYLE = """
+QToolBar {
+    spacing: 6px;
+    padding: 8px 10px 4px 10px;
+    border: none;
+    background: transparent;
+}
+QToolBar::separator {
+    width: 1px;
+    margin: 6px 4px;
+    background-color: palette(mid);
+}
+QToolBar QToolButton {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 0px;
+    padding: 5px 12px;
+    font-weight: 500;
+}
+QToolBar QToolButton:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+}
+QToolBar QToolButton:pressed {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+QLineEdit {
+    padding: 7px 12px;
+    border-radius: 6px;
+    border: 1px solid palette(mid);
+}
+QLineEdit:focus {
+    border: 1px solid #4c9aff;
+}
+QListWidget {
+    border-radius: 6px;
+    border: 1px solid palette(mid);
+    padding: 3px;
+}
+QListWidget::item {
+    padding: 5px 8px;
+    border-radius: 4px;
+}
+QTabWidget::pane {
+    border: 1px solid palette(mid);
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: rgba(0, 0, 0, 0.22);
+    border: 1px solid palette(mid);
+    border-bottom: none;
+    padding: 6px 14px;
+    margin-right: 2px;
+}
+QTabBar::tab:selected {
+    background-color: palette(window);
+    border: 1px solid palette(mid);
+    border-bottom: 1px solid palette(window);
+    font-weight: 600;
+}
+QTabBar::tab:!selected:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+QPushButton#tabClose {
+    background: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.65);
+    font-size: 14px;
+    font-weight: 600;
+    padding: 0px;
+}
+QPushButton#tabClose:hover {
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.16);
+}
+QTableView {
+    gridline-color: palette(midlight);
+    border: none;
+}
+QPlainTextEdit {
+    padding: 10px 12px;
+    border: none;
+}
+QStatusBar {
+    padding: 2px 8px 6px 8px;
+}
+"""
 
 
 class FrameModel(QAbstractTableModel):
@@ -86,32 +175,65 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.df = None
         self.setWindowTitle(APP_NAME)
-        self.resize(1100, 720)
+        self.resize(1120, 740)
+
+        self.series_label = QLabel("Séries (0)")
+        self.series_filter = QLineEdit()
+        self.series_filter.setPlaceholderText("Filtrar séries...")
+        self.series_filter.setClearButtonEnabled(True)
+        self.series_filter.textChanged.connect(self.filter_series)
 
         self.series = QListWidget()
         self.series.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.series.itemDoubleClicked.connect(lambda item: self.execute(f"plot {item.text()}"))
+
+        sidebar = QWidget()
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(6)
+        side_layout.addWidget(self.series_label)
+        side_layout.addWidget(self.series_filter)
+        side_layout.addWidget(self.series)
+
         self.table = QTableView()
+        self.table.setAlternatingRowColors(True)
+
         self.tabs = QTabWidget()
-        self.tabs.setTabsClosable(True)
         self.tabs.addTab(self.table, "Planilha")
-        self.tabs.tabBar().setTabButton(0, self.tabs.tabBar().ButtonPosition.RightSide, None)
-        self.tabs.tabCloseRequested.connect(lambda i: i and self.tabs.removeTab(i))
 
         splitter = QSplitter()
-        splitter.addWidget(self.series)
+        splitter.addWidget(sidebar)
         splitter.addWidget(self.tabs)
-        splitter.setSizes([200, 900])
+        splitter.setSizes([220, 900])
 
         self.command = CommandLine()
         self.command.returnPressed.connect(self.run_command)
 
         central = QWidget()
         layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 6, 10, 8)
+        layout.setSpacing(8)
         layout.addWidget(self.command)
         layout.addWidget(splitter)
         self.setCentralWidget(central)
         self.build_menus()
+        self.build_toolbar()
         self.statusBar().showMessage("Abra um arquivo (Ctrl+O) ou carregue os dados de exemplo.")
+
+    def _add_closable_tab(self, widget, title):
+        index = self.tabs.addTab(widget, title)
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(4, 0, 8, 0)
+        layout.setSpacing(0)
+        btn = QPushButton("×")
+        btn.setObjectName("tabClose")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedSize(18, 18)
+        btn.clicked.connect(lambda checked=False, w=widget: self.tabs.removeTab(self.tabs.indexOf(w)))
+        layout.addWidget(btn)
+        self.tabs.tabBar().setTabButton(index, self.tabs.tabBar().ButtonPosition.RightSide, container)
+        return index
 
     def action(self, menu, text, slot, shortcut=None):
         item = QAction(text, self)
@@ -119,6 +241,21 @@ class MainWindow(QMainWindow):
             item.setShortcut(QKeySequence(shortcut))
         item.triggered.connect(lambda checked=False: slot())
         menu.addAction(item)
+        return item
+
+    def build_toolbar(self):
+        tb = QToolBar("Atalhos")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.action(tb, "Abrir", self.open_file)
+        self.action(tb, "BCB", self.import_sgs)
+        tb.addSeparator()
+        self.action(tb, "MQO", self.ols_dialog)
+        self.action(tb, "ADF", self.adf_dialog)
+        self.action(tb, "ARIMA", self.arima_dialog)
+        self.action(tb, "VAR", self.var_dialog)
+        self.action(tb, "Correlograma", self.correl_dialog)
+        self.action(tb, "Gráfico", lambda: self.on_selected("plot"))
 
     def build_menus(self):
         file = self.menuBar().addMenu("Arquivo")
@@ -133,6 +270,7 @@ class MainWindow(QMainWindow):
         view = self.menuBar().addMenu("Ver")
         self.action(view, "Estatísticas descritivas", lambda: self.on_selected("stats"))
         self.action(view, "Correlação", lambda: self.on_selected("corr"))
+        self.action(view, "Correlograma (ACF/PACF)...", self.correl_dialog)
         self.action(view, "Gráfico de linha", lambda: self.on_selected("plot"))
         self.action(view, "Dispersão (2 séries)", lambda: self.on_selected("scat"))
 
@@ -141,6 +279,11 @@ class MainWindow(QMainWindow):
         self.action(estimate, "Teste ADF...", self.adf_dialog)
         self.action(estimate, "Cointegração (Engle-Granger)...", self.coint_dialog)
         self.action(estimate, "ARIMA (com previsão)...", self.arima_dialog)
+        estimate.addSeparator()
+        self.action(estimate, "VAR...", self.var_dialog)
+        self.action(estimate, "Impulso-Resposta (IRF)...", self.irf_dialog)
+        self.action(estimate, "Decomposição da Variância (FEVD)...", self.fevd_dialog)
+        self.action(estimate, "Causalidade de Granger...", self.granger_dialog)
 
         help_menu = self.menuBar().addMenu("Ajuda")
         self.action(help_menu, "Comandos", lambda: self.execute("help"), "F1")
@@ -150,15 +293,22 @@ class MainWindow(QMainWindow):
     def error(self, message):
         QMessageBox.warning(self, APP_NAME, str(message))
 
+    def filter_series(self, text):
+        needle = text.strip().lower()
+        for i in range(self.series.count()):
+            item = self.series.item(i)
+            item.setHidden(needle not in item.text().lower())
+
     def set_data(self, df):
         self.df = df
         self.table.setModel(FrameModel(df))
         self.series.clear()
         self.series.addItems(list(df.columns))
+        self.series_label.setText(f"Séries ({df.shape[1]})")
+        self.filter_series(self.series_filter.text())
         self.statusBar().showMessage(f"{len(df)} observações, {df.shape[1]} séries")
 
     def replace_data(self, df):
-        """Troca a base inteira; fecha resultados antigos para não misturar."""
         while self.tabs.count() > 1:
             self.tabs.removeTab(1)
         self.set_data(df)
@@ -277,12 +427,71 @@ class MainWindow(QMainWindow):
             h = values[2] or "12"
             self.execute(f"arima {values[0]} {values[1]} {h}")
 
+    def var_dialog(self):
+        names = self.selected()
+        values = ask(self, "Modelo VAR", [
+            ("Séries endógenas (y1 y2 ...)", " ".join(names)),
+            ("Defasagens (vazio = auto AIC)", "")])
+        if values and values[0]:
+            lags = f" {values[1]}" if values[1] else ""
+            self.execute(f"var {values[0]}{lags}")
+
+    def irf_dialog(self):
+        names = self.selected()
+        values = ask(self, "Função Impulso-Resposta (IRF)", [
+            ("Séries endógenas (y1 y2 ...)", " ".join(names)),
+            ("Defasagens (ex.: 1)", "1"),
+            ("Períodos (horizonte)", "10")])
+        if values and values[0]:
+            lags = values[1] or "1"
+            h = values[2] or "10"
+            self.execute(f"irf {values[0]} {lags} {h}")
+
+    def fevd_dialog(self):
+        names = self.selected()
+        values = ask(self, "Decomposição da Variância (FEVD)", [
+            ("Séries endógenas (y1 y2 ...)", " ".join(names)),
+            ("Defasagens (ex.: 1)", "1"),
+            ("Períodos (horizonte)", "10")])
+        if values and values[0]:
+            lags = values[1] or "1"
+            h = values[2] or "10"
+            self.execute(f"fevd {values[0]} {lags} {h}")
+
+    def granger_dialog(self):
+        names = self.selected()
+        values = ask(self, "Causalidade de Granger", [
+            ("Variável dependente (y)", names[0] if names else ""),
+            ("Variável explicativa (x)", names[1] if len(names) > 1 else ""),
+            ("Defasagens máximas (maxlag)", "4")])
+        if values and values[0] and values[1]:
+            maxlag = values[2] or "4"
+            self.execute(f"granger {values[0]} {values[1]} {maxlag}")
+
+    def correl_dialog(self):
+        names = self.selected()
+        values = ask(self, "Correlograma (ACF/PACF)", [
+            ("Série", names[0] if names else ""),
+            ("Defasagens", "20")])
+        if values and values[0]:
+            lags = values[1] or "20"
+            self.execute(f"correl {values[0]} {lags}")
+
     def run_command(self):
         text = self.command.text().strip()
         if text:
             self.command.remember(text)
             if self.execute(text):
                 self.command.clear()
+
+    def _text_widget(self, content):
+        widget = QPlainTextEdit(content)
+        widget.setReadOnly(True)
+        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        font.setPointSize(11)
+        widget.setFont(font)
+        widget.setLineWrapMode(QPlainTextEdit.NoWrap)
+        return widget
 
     def execute(self, line):
         try:
@@ -293,17 +502,101 @@ class MainWindow(QMainWindow):
         if kind == "data":
             self.set_data(content)
             return True
+        if kind == "forecast":
+            text, plot_data = content
+            self._add_closable_tab(self._text_widget(text), title)
+            chart_widget = self.forecast_chart(plot_data)
+            self.tabs.setCurrentIndex(self._add_closable_tab(chart_widget, f"Gráfico {title}"))
+            return True
+        if kind == "correl":
+            text, plot_data = content
+            self._add_closable_tab(self._text_widget(text), title)
+            chart_widget = self.correl_chart(plot_data)
+            self.tabs.setCurrentIndex(self._add_closable_tab(chart_widget, f"Gráfico {title}"))
+            return True
+        if kind == "irf":
+            text, plot_data = content
+            self._add_closable_tab(self._text_widget(text), title)
+            chart_widget = self.irf_chart(plot_data)
+            self.tabs.setCurrentIndex(self._add_closable_tab(chart_widget, f"Gráfico {title}"))
+            return True
         if kind == "text":
-            widget = QPlainTextEdit(content)
-            widget.setReadOnly(True)
-            font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-            font.setPointSize(10)
-            widget.setFont(font)
-            widget.setLineWrapMode(QPlainTextEdit.NoWrap)
+            widget = self._text_widget(content)
         else:
             widget = self.chart(kind, content)
-        self.tabs.setCurrentIndex(self.tabs.addTab(widget, title))
+        self.tabs.setCurrentIndex(self._add_closable_tab(widget, title))
         return True
+
+    def irf_chart(self, plot_data):
+        names = plot_data["names"]
+        k = len(names)
+        periods = plot_data["periods"]
+        irfs = plot_data["irfs"]
+        lower = plot_data["lower"]
+        upper = plot_data["upper"]
+
+        figure = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(figure)
+        for i, resp in enumerate(names):
+            for j, shock in enumerate(names):
+                ax = figure.add_subplot(k, k, i * k + j + 1)
+                ax.plot(periods, irfs[:, i, j], linewidth=1.4)
+                ax.fill_between(periods, lower[:, i, j], upper[:, i, j], alpha=0.18)
+                ax.axhline(0, color="black", linewidth=0.7, linestyle="--")
+                ax.set_title(f"{resp} <- {shock}", fontsize=9)
+                ax.tick_params(labelsize=8)
+                ax.grid(alpha=0.2)
+                ax.spines[["top", "right"]].set_visible(False)
+
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.addWidget(NavigationToolbar2QT(canvas, widget))
+        layout.addWidget(canvas)
+        return widget
+
+    def correl_chart(self, plot_data):
+        figure = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(figure)
+        lags = plot_data["lags"]
+        ci = plot_data["ci"]
+        for idx, (key, title) in enumerate([("acf", "ACF (Autocorrelação)"),
+                                            ("pacf", "PACF (Autocorrelação Parcial)")], start=1):
+            ax = figure.add_subplot(1, 2, idx)
+            ax.bar(lags, plot_data[key], width=0.5, alpha=0.8)
+            ax.axhline(0, color="black", linewidth=0.8)
+            ax.axhline(ci, linestyle="--", linewidth=0.8, alpha=0.7)
+            ax.axhline(-ci, linestyle="--", linewidth=0.8, alpha=0.7)
+            ax.set_title(f"{title} — {plot_data['name']}")
+            ax.set_xlabel("Defasagem")
+            ax.grid(alpha=0.25)
+            ax.spines[["top", "right"]].set_visible(False)
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.addWidget(NavigationToolbar2QT(canvas, widget))
+        layout.addWidget(canvas)
+        return widget
+
+    def forecast_chart(self, plot_data):
+        figure = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(figure)
+        axes = figure.add_subplot()
+        hist = plot_data["hist"]
+        mean = plot_data["mean"]
+        lower = plot_data["lower"]
+        upper = plot_data["upper"]
+        axes.plot(hist.index, hist.values, label=plot_data["name"])
+        axes.plot(mean.index, mean.values, linestyle="--", label="Previsão")
+        axes.fill_between(mean.index, lower.values, upper.values, alpha=0.2, label="IC 95%")
+        p, d, q = plot_data["order"]
+        axes.set_title(f"Previsão ARIMA({p},{d},{q}) — {plot_data['name']}")
+        axes.legend(frameon=False)
+        axes.grid(alpha=0.25)
+        axes.spines[["top", "right"]].set_visible(False)
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.addWidget(NavigationToolbar2QT(canvas, widget))
+        layout.addWidget(canvas)
+        return widget
 
     def chart(self, kind, series):
         figure = Figure(layout="constrained")
@@ -330,6 +623,7 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

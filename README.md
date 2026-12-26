@@ -1,12 +1,12 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.2.0**.
+Programa de econometria de código aberto (GPL-3). Versão **0.3.0**.
 
 Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels e Matplotlib. Suporta arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
 ## Como rodar
 
-Precisa do Python 3.10 ou mais novo (https://www.python.org). Na instalação no Windows, marque "Add Python to PATH".
+Precisa do Python 3.10 ou mais novo ([https://www.python.org](https://www.python.org)). Na instalação no Windows, marque "Add Python to PATH".
 
 - **Windows:** dê dois cliques em `iniciar_windows.bat`. A primeira vez demora, porque baixa as bibliotecas.
 - **Mac:** abra o Terminal, digite `bash ` (com espaço), arraste o arquivo `iniciar_mac.command` para a janela e aperte Enter. No Mac, use Cmd no lugar de Ctrl e o menu Ajuda no lugar de F1.
@@ -26,6 +26,11 @@ ls consumo c renda juros --nw
 adf renda
 coint consumo renda juros
 arima consumo 1 0 1 12
+correl consumo 20
+var consumo renda juros
+irf consumo renda juros 1 10
+fevd consumo renda juros 1 10
+granger consumo renda 4
 genr lr = log(renda)
 plot consumo renda
 ```
@@ -42,7 +47,12 @@ plot consumo renda
 | `genr z = expressão` | Cria uma nova série transformada |
 | `adf x [n\|c\|ct]` | Teste de raiz unitária de Dickey-Fuller Aumentado |
 | `coint y x1 [x2 ...] [c\|ct]` | Teste de cointegração de Engle-Granger |
-| `arima y p d q [h]` | Modelo ARIMA(p,d,q) com previsão de `h` passos (padrão: 12) e IC 95% |
+| `arima y p d q [h]` | Modelo ARIMA(p,d,q) com previsão de `h` passos (padrão: 12), IC 95% e gráfico |
+| `correl y [lags]` | Correlograma ACF/PACF com tabela Ljung-Box e gráficos lado a lado |
+| `var y1 y2 ... [lags]` | Modelo VAR no estilo EViews (sem `lags`, seleciona automaticamente pelo menor AIC) |
+| `irf y1 y2 ... [lags] [h]` | Função Impulso-Resposta do VAR (tabela e grade de gráficos com IC 95%) |
+| `fevd y1 y2 ... [lags] [h]` | Decomposição da Variância do Erro de Previsão do VAR (em %) |
+| `granger y x [maxlag]` | Teste de Causalidade de Granger (`x` Granger-causa `y`?) |
 | `stats [x y ...]` | Estatísticas descritivas |
 | `corr [x y ...]` | Matriz de correlação |
 | `plot x [y ...]` | Gráfico de linha |
@@ -57,18 +67,20 @@ CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os no
 Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
 Ao importar do Banco Central (SGS), as séries são juntadas automaticamente pela data.
 
-## Novidades da v0.2.0
+## Novidades da v0.3.0
 
-- Teste de cointegração de Engle-Granger (`coint`)
-- Erros padrão robustos de White (`--white`) e Newey-West/HAC (`--nw`) no MQO
-- Estimação de modelos ARIMA com teste Ljung-Box e previsão com intervalo de confiança de 95% (`arima`)
+- Gráfico da previsão do ARIMA com banda de confiança de 95% (`arima`)
+- Correlograma (ACF/PACF) com tabela Ljung-Box e gráficos lado a lado (`correl`)
+- Estimação de modelos VAR no estilo EViews com critérios de seleção de defasagem (`AIC`, `BIC/SC`, `HQIC`, `FPE`) e estatísticas por equação (`var`)
+- Função Impulso-Resposta (`irf`) com tabela e grade de gráficos (banda de 95%)
+- Decomposição da Variância do Erro de Previsão (`fevd`) em valores percentuais
+- Teste de Causalidade de Granger (`granger`) com decisão automática a 5%
+- Refinamentos de interface: botões quadrados na barra de ferramentas, filtro de busca na lista de séries, duplo clique para plotar e abas com botão `×` alinhado
 
 ## O que ainda não tem
 
 - Abrir arquivos `.wf1` do EViews
-- Gráfico da previsão do ARIMA com banda de confiança
-- VAR e dados em painel
-- Correlograma (ACF/PACF)
+- Dados em painel
 - Salvar o projeto inteiro (dá para salvar os dados e cada resultado separadamente)
 
 ## Testes

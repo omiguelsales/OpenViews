@@ -1,4 +1,4 @@
-"""MQO, testes de diagnóstico, ADF, cointegração, ARIMA e estatísticas."""
+"""MQO, testes de diagnóstico, ADF, cointegração, ARIMA, correlograma e estatísticas."""
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -6,7 +6,7 @@ from statsmodels.stats.diagnostic import (acorr_breusch_godfrey, acorr_ljungbox,
                                           het_breuschpagan, het_white)
 from statsmodels.stats.stattools import durbin_watson, jarque_bera
 from statsmodels.tsa.arima.model import ARIMA
-from statsmodels.tsa.stattools import adfuller, coint
+from statsmodels.tsa.stattools import acf, adfuller, coint, pacf
 
 from .expr import evaluate
 
@@ -105,13 +105,24 @@ def ols_report(df, terms, cov="ols"):
         add("White (heteroced.)", lambda: het_white(resid, res.model.exog)[:2])
     for lags in (1, 2):
         add(f"Breusch-Godfrey LM, {lags} defasagem(ns)",
-            lambda lags=lags: acorr_breusch_godfrey(res, nlags=lags)[:2])
+            lambda lags=lags: acorr_breusch_godfrey(res, nlags=lags, result_object=False)[:2])
     rows.append(LINE)
     return "\n".join(rows), res
 
 
 def _label(x):
     return x.strftime("%d/%m/%Y") if isinstance(x, pd.Timestamp) else str(x + 1)
+
+
+def _future_index(index, horizon):
+    if isinstance(index, pd.DatetimeIndex):
+        freq = pd.infer_freq(index)
+        if freq:
+            return pd.date_range(index[-1], periods=horizon + 1, freq=freq)[1:]
+        if len(index) >= 2:
+            step = index[-1] - index[-2]
+            return pd.DatetimeIndex([index[-1] + step * (i + 1) for i in range(horizon)])
+    return pd.RangeIndex(len(index) + 1, len(index) + horizon + 1)
 
 
 def adf_report(df, term, trend="c"):
@@ -123,7 +134,7 @@ def adf_report(df, term, trend="c"):
         raise ValueError("A série tem valores faltando no meio; o ADF precisa de amostra contínua.")
     if len(data) < 12 or data["y"].nunique() < 2:
         raise ValueError("O ADF precisa de pelo menos 12 observações e de uma série não constante.")
-    stat, p, lags, nobs, crit = adfuller(data["y"], regression=trend, autolag="BIC")[:5]
+    stat, p, lags, nobs, crit = adfuller(data["y"], regression=trend, autolag="BIC", result_object=False)[:5]
     rows = [LINE, f"Teste de Dickey-Fuller Aumentado: {term}",
             "H0: a série tem raiz unitária", f"Determinísticos: {names[trend]}",
             f"Defasagens (critério de Schwarz): {lags}    Observações: {nobs}", THIN,
@@ -219,7 +230,56 @@ def arima_report(df, term, p=1, d=0, q=0, horizon=12):
     for i in range(horizon):
         rows.append(f"{f't+{i + 1}':<12}{mean[i]:>16.6g}{ci[i, 0]:>18.6g}{ci[i, 1]:>18.6g}")
     rows.append(LINE)
-    return "\n".join(rows), res
+
+    hist_index = data.index if isinstance(data.index, pd.DatetimeIndex) else pd.RangeIndex(1, n + 1)
+    fc_index = _future_index(data.index, horizon)
+    plot_data = {
+        "name": term,
+        "order": (p, d, q),
+        "hist": pd.Series(y, index=hist_index),
+        "mean": pd.Series(mean, index=fc_index),
+        "lower": pd.Series(ci[:, 0], index=fc_index),
+        "upper": pd.Series(ci[:, 1], index=fc_index),
+    }
+    return "\n".join(rows), plot_data
+
+
+def correl_report(df, term, nlags=20):
+    data, gaps = _sample([evaluate(term, df).rename("y")])
+    if gaps:
+        raise ValueError("A série tem valores faltando no meio; o correlograma precisa de amostra contínua.")
+    y = data["y"].to_numpy()
+    n = len(y)
+    if n < 10 or data["y"].nunique() < 2:
+        raise ValueError("O correlograma precisa de pelo menos 10 observações e série não constante.")
+    nlags = min(int(nlags), max(1, (n // 2) - 1))
+    acf_vals = acf(y, nlags=nlags, fft=False)[1:]
+    pacf_vals = pacf(y, nlags=nlags, method="ywm")[1:]
+    lb = acorr_ljungbox(y, lags=list(range(1, nlags + 1)), return_df=True)
+    ci = 1.96 / np.sqrt(n)
+    rows = [
+        LINE,
+        f"Correlograma (ACF e PACF): {term}",
+        f"Amostra: {_label(data.index[0])} a {_label(data.index[-1])}    Observações: {n}",
+        f"Banda de significância (95%): ±{ci:.4f}",
+        LINE,
+        f"{'Defasagem':<12}{'ACF':>12}{'PACF':>12}{'Q-Stat':>14}{'Prob.':>12}",
+        THIN,
+    ]
+    for i in range(nlags):
+        rows.append(
+            f"{i + 1:<12}{acf_vals[i]:>12.4f}{pacf_vals[i]:>12.4f}"
+            f"{lb['lb_stat'].iloc[i]:>14.4f}{lb['lb_pvalue'].iloc[i]:>12.4f}"
+        )
+    rows.append(LINE)
+    plot_data = {
+        "name": term,
+        "lags": np.arange(1, nlags + 1),
+        "acf": acf_vals,
+        "pacf": pacf_vals,
+        "ci": ci,
+    }
+    return "\n".join(rows), plot_data
 
 
 def stats_report(df, terms):
