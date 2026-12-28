@@ -1,13 +1,16 @@
 import zipfile
 
+from linearmodels.panel import FirstDifferenceOLS, PanelOLS, PooledOLS, RandomEffects
 import numpy as np
 import pandas as pd
 import pytest
+import statsmodels.api as sm
 from statsmodels.tsa.stattools import adfuller
 
 from openviews import data, engine, project
 from openviews.equation import EquationResult
 from openviews.expr import evaluate
+from openviews.panel import PanelResult
 
 
 @pytest.fixture
@@ -16,6 +19,22 @@ def df():
     x, z = rng.normal(10, 2, 80), rng.normal(5, 1, 80)
     y = 2 + 0.5 * x - 1.2 * z + rng.normal(0, 1, 80)
     return pd.DataFrame({"y": y, "x": x, "z": z})
+
+
+@pytest.fixture
+def panel_df():
+    rng = np.random.default_rng(42)
+    entities = ["Niteroi", "Sao_Goncalo", "Marica", "Rio", "Duque", "Nova_Iguacu"]
+    years = [2018, 2019, 2020, 2021, 2022, 2023]
+    rows = []
+    for i, ent in enumerate(entities):
+        alpha_i = i * 1.5
+        for t in years:
+            x = rng.normal(10, 2)
+            z = rng.normal(5, 1)
+            y = 3.0 + alpha_i + 0.2 * (t - 2018) + 1.2 * x - 0.5 * z + rng.normal(0, 0.8)
+            rows.append({"municipio": ent, "ano": t, "y": y, "x": x, "z": z})
+    return pd.DataFrame(rows)
 
 
 def test_ols_matches_matrix_formula(df):
@@ -57,7 +76,6 @@ def test_robust_ols(df):
     out_w = eq_w.summary_text()
     assert "White (HC1)" in out_w
 
-    # Confere os erros padrão HC1 manualmente
     X = np.column_stack([np.ones(len(df)), df.x, df.z])
     n, k = X.shape
     XtX_inv = np.linalg.inv(X.T @ X)
@@ -124,15 +142,106 @@ def test_equation_diagnostics_forecast_and_wald(df):
         assert k == "text"
         assert isinstance(out, str) and len(out) > 10
 
-    # Erro sem equação prévia
     with pytest.raises(ValueError, match="Nenhuma equação estimada"):
         engine.run(df, "bg 2")
 
-    # Conferência numérica do RMSE da previsão
     fc = eq.forecast("static")
     err = np.asarray(eq.y_actual) - np.asarray(eq.fitted)
     np.testing.assert_allclose(fc["rmse"], np.sqrt(np.mean(err ** 2)))
     np.testing.assert_allclose(fc["mae"], np.mean(np.abs(err)))
+
+
+def test_panel_structure_and_duplicates(panel_df):
+    kind, _, spec = engine.run(panel_df, "panelset municipio ano")
+    assert kind == "panel_spec"
+    assert spec["n_entities"] == 6
+    assert spec["n_periods"] == 6
+    assert spec["balanced"] is True
+    assert "Balanceado" in spec["text"]
+
+    unbal = panel_df.iloc[1:].copy()
+    _, _, spec_u = engine.run(unbal, "panelset municipio ano")
+    assert spec_u["balanced"] is False
+    assert "Desbalanceado" in spec_u["text"]
+
+    dup = pd.concat([panel_df, panel_df.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicatas"):
+        engine.run(dup, "panelset municipio ano")
+
+
+def test_panel_models_match_linearmodels(panel_df):
+    _, _, spec = engine.run(panel_df, "panelset municipio ano")
+
+    mi = panel_df.set_index(["municipio", "ano"]).sort_index()
+    y = mi["y"].astype(float)
+    X = sm.add_constant(mi[["x", "z"]].astype(float))
+    X_noconst = mi[["x", "z"]].astype(float)
+
+    ref_pooled = PooledOLS(y, X).fit(cov_type="unadjusted")
+    kind, _, res_pooled = engine.run(panel_df, "panel y c x z --pooled", panel_spec=spec)
+    assert kind == "panel"
+    assert isinstance(res_pooled, PanelResult)
+    np.testing.assert_allclose(res_pooled.params, ref_pooled.params.to_numpy())
+    np.testing.assert_allclose(res_pooled.bse, ref_pooled.std_errors.to_numpy())
+
+    ref_fe = PanelOLS(y, X, entity_effects=True).fit(cov_type="clustered", cluster_entity=True)
+    _, _, res_fe = engine.run(panel_df, "panel y c x z --fe --cluster_entity", panel_spec=spec)
+    np.testing.assert_allclose(res_fe.params, ref_fe.params.to_numpy())
+    np.testing.assert_allclose(res_fe.bse, ref_fe.std_errors.to_numpy())
+    assert res_fe.f_pool is not None
+
+    ref_tw = PanelOLS(y, X, entity_effects=True, time_effects=True).fit(cov_type="unadjusted")
+    _, _, res_tw = engine.run(panel_df, "panel y c x z --fe_both", panel_spec=spec)
+    np.testing.assert_allclose(res_tw.params, ref_tw.params.to_numpy())
+
+    ref_re = RandomEffects(y, X).fit(cov_type="unadjusted")
+    _, _, res_re = engine.run(panel_df, "panel y c x z --re", panel_spec=spec)
+    np.testing.assert_allclose(res_re.params, ref_re.params.to_numpy())
+
+    ref_fd = FirstDifferenceOLS(y, X_noconst).fit(cov_type="unadjusted")
+    _, _, res_fd = engine.run(panel_df, "panel y x z --fd", panel_spec=spec)
+    np.testing.assert_allclose(res_fd.params, ref_fd.params.to_numpy())
+    np.testing.assert_allclose(res_fd.bse, ref_fd.std_errors.to_numpy())
+
+    with pytest.raises(ValueError, match="Constante \\(c\\) não é permitida"):
+        engine.run(panel_df, "panel y c x z --fd", panel_spec=spec)
+
+    kind_h, _, out_h = engine.run(panel_df, "hausman", panel_spec=spec, last_panel=res_fe)
+    assert kind_h == "text"
+    assert "Teste de Hausman" in out_h
+
+    res_reloaded = PanelResult.from_dict(res_fe.to_dict())
+    np.testing.assert_allclose(res_reloaded.params, res_fe.params)
+
+    with pytest.raises(ValueError, match="Estrutura de painel não definida"):
+        engine.run(panel_df, "panel y c x z --fe")
+
+
+def test_project_roundtrip_panel_spec_and_results(panel_df, tmp_path):
+    _, _, spec = engine.run(panel_df, "panelset municipio ano")
+    _, _, res_fe = engine.run(panel_df, "panel y c x z --fe --cluster_entity", panel_spec=spec)
+
+    ov_path = tmp_path / "painel_rj.ov"
+    project.save_project(
+        ov_path,
+        panel_df,
+        results=[],
+        history=["panelset municipio ano", "panel y c x z --fe --cluster_entity"],
+        equations=[],
+        panel_spec=spec,
+        panels=[res_fe],
+    )
+
+    loaded_df, _, loaded_history, meta = project.load_project(ov_path)
+    assert loaded_df["municipio"].iloc[0] == "Niteroi"
+    assert meta["panel_spec"]["id_col"] == "municipio"
+    assert meta["panel_spec"]["time_col"] == "ano"
+    assert meta["panel_spec"]["balanced"] is True
+    assert len(meta["panels"]) == 1
+    p_loaded = PanelResult.from_dict(meta["panels"][0])
+    np.testing.assert_allclose(p_loaded.params, res_fe.params)
+    np.testing.assert_allclose(p_loaded.bse, res_fe.bse)
+    assert loaded_history == ["panelset municipio ano", "panel y c x z --fe --cluster_entity"]
 
 
 def test_lags_and_functions(df):
@@ -266,6 +375,30 @@ def test_us_csv(tmp_path):
     path.write_text("date,a\n2020-01-12,1.5\n2020-02-01,2.5\n")
     df = data.read_file(path)
     assert df.index[0] == pd.Timestamp("2020-01-12") and df.a.sum() == 4
+
+
+def test_csv_preserves_text_id_for_panel(tmp_path):
+    path = tmp_path / "painel_texto.csv"
+    path.write_text(
+        "municipio;ano;y;x\n"
+        "Niteroi;2020;10,5;2,0\n"
+        "Niteroi;2021;11,0;2,5\n"
+        "Marica;2020;9,0;1,5\n"
+        "Marica;2021;9,8;1,8\n",
+        encoding="utf-8-sig",
+    )
+    df = data.read_file(path)
+    assert list(df.columns) == ["municipio", "ano", "y", "x"]
+    assert df["municipio"].iloc[0] == "Niteroi"
+    kind, _, spec = engine.run(df, "panelset municipio ano")
+    assert kind == "panel_spec"
+    assert spec["n_entities"] == 2
+    assert spec["balanced"] is True
+
+    only_text = tmp_path / "so_texto.csv"
+    only_text.write_text("a;b\nfoo;bar\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="nenhuma coluna numérica"):
+        data.read_file(only_text)
 
 
 def test_sgs_parser():

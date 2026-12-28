@@ -35,8 +35,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, __version__, data, engine, project
+from . import APP_NAME, __version__, data, engine, panel, project
 from .equation import EquationResult
+from .panel import PanelResult
 
 STYLE = """
 QMenuBar {
@@ -181,7 +182,11 @@ class FrameModel(QAbstractTableModel):
     def data(self, index, role=Qt.DisplayRole):
         if role == Qt.DisplayRole:
             value = self.df.iat[index.row(), index.column()]
-            return "NA" if pd.isna(value) else f"{value:.10g}"
+            if pd.isna(value):
+                return "NA"
+            if isinstance(value, (int, float, np.integer, np.floating)):
+                return f"{value:.10g}"
+            return str(value)
         if role == Qt.TextAlignmentRole:
             return int(Qt.AlignRight | Qt.AlignVCenter)
 
@@ -424,6 +429,71 @@ class EquationWidget(QWidget):
         self._set_view(container)
 
 
+class PanelWidget(QWidget):
+    """Aba de resultado de Dados em Painel com Saída, Teste de Hausman e Copiar Tabela."""
+
+    def __init__(self, res: PanelResult, df_getter, parent=None):
+        super().__init__(parent)
+        self.res = res
+        self.df_getter = df_getter
+        self.stack = QStackedWidget()
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 6, 8, 4)
+        bar.setSpacing(6)
+
+        btn_out = QPushButton("Saída")
+        btn_out.setObjectName("eqBtn")
+        btn_out.clicked.connect(self.show_output)
+
+        btn_hausman = QPushButton("Teste de Hausman")
+        btn_hausman.setObjectName("eqBtn")
+        btn_hausman.clicked.connect(self.show_hausman)
+
+        btn_copy = QToolButton()
+        btn_copy.setObjectName("eqBtn")
+        btn_copy.setText("Copiar Tabela")
+        btn_copy.setPopupMode(QToolButton.InstantPopup)
+        copy_menu = QMenu(btn_copy)
+        copy_menu.addAction("Texto", lambda: QApplication.clipboard().setText(self.res.summary_text()))
+        copy_menu.addAction("TSV (Planilha)", lambda: QApplication.clipboard().setText(self.res.to_tsv()))
+        copy_menu.addAction("LaTeX", lambda: QApplication.clipboard().setText(self.res.to_latex()))
+        btn_copy.setMenu(copy_menu)
+
+        bar.addWidget(btn_out)
+        bar.addWidget(btn_hausman)
+        bar.addStretch(1)
+        bar.addWidget(btn_copy)
+
+        self.output_widget = _make_mono_text(res.summary_text())
+        self.stack.addWidget(self.output_widget)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addLayout(bar)
+        layout.addWidget(self.stack)
+
+    def _set_view(self, widget):
+        while self.stack.count() > 1:
+            old = self.stack.widget(1)
+            self.stack.removeWidget(old)
+            old.deleteLater()
+        self.stack.addWidget(widget)
+        self.stack.setCurrentWidget(widget)
+
+    def show_output(self):
+        self.stack.setCurrentWidget(self.output_widget)
+
+    def show_hausman(self):
+        df = self.df_getter()
+        try:
+            h = panel.compute_hausman(df, self.res.id_col, self.res.time_col, self.res.dep_name, self.res.reg_names)
+            self._set_view(_make_mono_text(h["text"]))
+        except Exception as exc:
+            self._set_view(_make_mono_text(f"Não foi possível calcular o Teste de Hausman:\n{exc}"))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -431,6 +501,8 @@ class MainWindow(QMainWindow):
         self.project_path = None
         self.dirty = False
         self.last_eq = None
+        self.panel_spec = None
+        self.last_panel = None
         self.resize(1160, 760)
 
         self.series_label = QLabel("Séries (0)")
@@ -493,8 +565,12 @@ class MainWindow(QMainWindow):
             return
         proj = Path(self.project_path).name if self.project_path else "sem arquivo"
         state = "não salvo" if self.dirty else "salvo"
+        panel_info = ""
+        if self.panel_spec:
+            bal = "bal." if self.panel_spec["balanced"] else "desbal."
+            panel_info = f"  |  Painel: N={self.panel_spec['n_entities']}, {bal}"
         self.statusBar().showMessage(
-            f"Projeto: {proj}  |  Amostra: {len(self.df)} obs.  |  Séries: {self.df.shape[1]}  |  {state}"
+            f"Projeto: {proj}  |  Amostra: {len(self.df)} obs.  |  Séries: {self.df.shape[1]}{panel_info}  |  {state}"
         )
 
     def mark_dirty(self, dirty=True):
@@ -534,6 +610,7 @@ class MainWindow(QMainWindow):
         self.action(tb, "BCB", self.import_sgs)
         tb.addSeparator()
         self.action(tb, "MQO", self.ols_dialog)
+        self.action(tb, "Painel", self.panel_dialog)
         self.action(tb, "ADF", self.adf_dialog)
         self.action(tb, "ARIMA", self.arima_dialog)
         self.action(tb, "VAR", self.var_dialog)
@@ -564,6 +641,9 @@ class MainWindow(QMainWindow):
 
         estimate = self.menuBar().addMenu("Estimar")
         self.action(estimate, "MQO...", self.ols_dialog)
+        self.action(estimate, "Estrutura de Painel...", self.panelset_dialog)
+        self.action(estimate, "Painel (Pooled / FE / RE / FD)...", self.panel_dialog)
+        estimate.addSeparator()
         self.action(estimate, "Teste ADF...", self.adf_dialog)
         self.action(estimate, "Cointegração (Engle-Granger)...", self.coint_dialog)
         self.action(estimate, "ARIMA (com previsão)...", self.arima_dialog)
@@ -600,6 +680,8 @@ class MainWindow(QMainWindow):
         while self.tabs.count() > 1:
             self.tabs.removeTab(1)
         self.last_eq = None
+        self.panel_spec = None
+        self.last_panel = None
         self.set_data(df)
 
     def collect_results(self):
@@ -621,6 +703,14 @@ class MainWindow(QMainWindow):
                 equations.append(widget.eq)
         return equations
 
+    def collect_panels(self):
+        panels = []
+        for i in range(1, self.tabs.count()):
+            widget = self.tabs.widget(i)
+            if isinstance(widget, PanelWidget):
+                panels.append(widget.res)
+        return panels
+
     def save_project_to(self, path):
         if self.df is None:
             raise ValueError("Não há dados para salvar no projeto.")
@@ -630,6 +720,8 @@ class MainWindow(QMainWindow):
             self.collect_results(),
             self.command.history,
             equations=self.collect_equations(),
+            panel_spec=self.panel_spec,
+            panels=self.collect_panels(),
         )
         self.project_path = str(path)
         self.mark_dirty(False)
@@ -637,12 +729,17 @@ class MainWindow(QMainWindow):
     def load_project_from(self, path):
         df, results, history, meta = project.load_project(path)
         self.replace_data(df)
+        self.panel_spec = meta.get("panel_spec")
         for item in results:
             self._add_closable_tab(self._text_widget(item["text"]), item["title"])
         for eq_dict in meta.get("equations", []):
             eq = EquationResult.from_dict(eq_dict)
             self.last_eq = eq
             self._add_closable_tab(EquationWidget(eq, self), eq.title())
+        for p_dict in meta.get("panels", []):
+            p_res = PanelResult.from_dict(p_dict)
+            self.last_panel = p_res
+            self._add_closable_tab(PanelWidget(p_res, lambda: self.df, self), p_res.title())
         self.command.history = list(history)
         self.command.position = len(self.command.history)
         self.project_path = str(path)
@@ -773,6 +870,8 @@ class MainWindow(QMainWindow):
         widget = self.tabs.currentWidget()
         if isinstance(widget, EquationWidget):
             text = widget.eq.summary_text()
+        elif isinstance(widget, PanelWidget):
+            text = widget.res.summary_text()
         elif isinstance(widget, QPlainTextEdit):
             text = widget.toPlainText()
         else:
@@ -809,6 +908,32 @@ class MainWindow(QMainWindow):
             elif opt in ("nw", "hac"):
                 flag = " --nw"
             self.execute(f"ls {values[0]} {values[1]}{flag}")
+
+    def panelset_dialog(self):
+        names = self.selected()
+        values = ask(self, "Estrutura de Painel", [
+            ("Unidade (id)", names[0] if names else ""),
+            ("Tempo (t)", names[1] if len(names) > 1 else ""),
+        ])
+        if values and values[0] and values[1]:
+            self.execute(f"panelset {values[0]} {values[1]}")
+
+    def panel_dialog(self):
+        if not self.panel_spec:
+            self.panelset_dialog()
+            if not self.panel_spec:
+                return
+        names = self.selected()
+        values = ask(self, "Estimar Dados em Painel", [
+            ("Variável dependente", names[0] if names else ""),
+            ("Explicativas (ex.: c x1 x2)", " ".join(["c"] + names[1:])),
+            ("Método (pooled, fe, fe_time, fe_both, re, fd)", "fe"),
+            ("Erros padrão (unadjusted, robust, cluster_entity, cluster_time, cluster_both)", "unadjusted"),
+        ])
+        if values and values[0] and values[1]:
+            method = values[2] or "fe"
+            se = values[3] or "unadjusted"
+            self.execute(f"panel {values[0]} {values[1]} --{method} --{se}")
 
     def adf_dialog(self):
         names = self.selected()
@@ -908,12 +1033,30 @@ class MainWindow(QMainWindow):
 
     def execute(self, line):
         try:
-            kind, title, content = engine.run(self.df, line, last_eq=self.last_eq)
+            kind, title, content = engine.run(
+                self.df,
+                line,
+                last_eq=self.last_eq,
+                panel_spec=self.panel_spec,
+                last_panel=self.last_panel,
+            )
         except Exception as exc:
             self.error(exc)
             return False
         if kind == "data":
             self.set_data(content)
+            self.mark_dirty(True)
+            return True
+        if kind == "panel_spec":
+            self.panel_spec = content
+            widget = self._text_widget(content["text"])
+            self.tabs.setCurrentIndex(self._add_closable_tab(widget, title))
+            self.mark_dirty(True)
+            return True
+        if kind == "panel":
+            self.last_panel = content
+            widget = PanelWidget(content, lambda: self.df, self)
+            self.tabs.setCurrentIndex(self._add_closable_tab(widget, title))
             self.mark_dirty(True)
             return True
         if kind == "equation":

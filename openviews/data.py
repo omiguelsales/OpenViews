@@ -1,6 +1,7 @@
 """Leitura de arquivos e séries do Banco Central."""
 import csv
 import json
+import re
 import ssl
 import urllib.parse
 import urllib.request
@@ -24,8 +25,10 @@ def _clean_name(name, used):
 
 
 def prepare(df):
-    """Padroniza nomes, usa a coluna de datas como índice e converte números."""
+    """Padroniza nomes, usa a coluna de datas como índice, converte números e preserva texto (id de painel)."""
     df = df.dropna(how="all").dropna(axis=1, how="all").copy()
+    if df.empty:
+        raise ValueError("O arquivo não contém dados válidos.")
     first = df.columns[0]
     col = df[first]
     if not pd.api.types.is_numeric_dtype(col):
@@ -46,9 +49,12 @@ def prepare(df):
                 raw = raw.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
             num = pd.to_numeric(raw, errors="coerce")
             if num.notna().sum() == df[c].notna().sum():
-                df[c] = num
-    df = df.select_dtypes("number").astype(float)
-    if df.empty:
+                df[c] = num.astype(float)
+            else:
+                df[c] = df[c].astype("string").str.strip()
+        else:
+            df[c] = df[c].astype(float)
+    if df.select_dtypes("number").empty:
         raise ValueError("Não encontrei nenhuma coluna numérica no arquivo.")
     return df
 
@@ -72,7 +78,6 @@ def read_file(path):
 
 
 def _has_thousands(sample):
-    import re
     return bool(re.search(r"\d{1,3}(\.\d{3})+,\d", sample))
 
 
