@@ -1,8 +1,8 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.3.0**.
+Programa de econometria de código aberto (GPL-3). Versão **0.4.0**.
 
-Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels e Matplotlib. Suporta arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
+Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
 ## Como rodar
 
@@ -61,11 +61,11 @@ plot consumo renda
 
 Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs( )`, `d( )`, `dlog( )` e defasagens como `x(-1)`.
 
-## Seus dados
+## Seus dados e projetos
 
-CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha.
-Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
-Ao importar do Banco Central (SGS), as séries são juntadas automaticamente pela data.
+- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, abas de resultados em texto e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
+- **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
+- **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
 
 ## Novidades da 0.4.0
 
@@ -73,24 +73,24 @@ Ao importar do Banco Central (SGS), as séries são juntadas automaticamente pel
 - Formato seguro baseado em ZIP com `data.csv` e `meta.json` (UTF-8), sem uso de `pickle`.
 - Escrita atômica ao salvar (grava em arquivo temporário no mesmo diretório e só então substitui o arquivo final).
 - Indicador de alterações não salvas (`*` no título da janela) e confirmação ao fechar ou abrir outro projeto com mudanças pendentes.
-
-## Rodar os testes
-
-```bash
-~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q
-```
+- Botão **Salvar** na barra de ferramentas e abertura unificada de `.ov`, CSV e Excel pelo botão **Abrir** (`Ctrl+O` / `Cmd+O`), mantendo o menu nativo na barra superior do macOS.
 
 ## O que ainda não tem
 
 - Abrir arquivos `.wf1` do EViews
 - Dados em painel
-- Salvar o projeto inteiro (dá para salvar os dados e cada resultado separadamente)
 
 ## Testes
 
 ```bash
 pip install pytest
 python -m pytest
+```
+
+Com `uv`:
+
+```bash
+~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q
 ```
 
 ## Licença
