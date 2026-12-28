@@ -10,7 +10,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from openviews.app import MainWindow
+from openviews.app import EquationWidget, MainWindow
 
 
 def test_gui_smoke():
@@ -34,7 +34,6 @@ def test_gui_smoke():
     )
     window.set_data(df)
 
-    # genr altera a base e não abre nova aba
     assert window.execute("genr r2 = renda^2") is True
     assert erros == []
     assert "r2" in window.df.columns
@@ -51,6 +50,16 @@ def test_gui_smoke():
         "ls consumo c renda juros --white",
         "ls consumo c renda juros --nw",
         "ls d(consumo) c d(renda)",
+        "bg 2",
+        "bp",
+        "white",
+        "arch 2",
+        "jb",
+        "vif",
+        "reset 2",
+        "cusum",
+        "cusumsq",
+        "forecast static",
         "adf renda",
         "adf renda c aic",
         "coint consumo renda juros",
@@ -67,6 +76,8 @@ def test_gui_smoke():
         assert ok is True, f"Falhou: {cmd}"
         assert erros == [], f"Erros em {cmd}: {erros}"
     assert window.tabs.count() > abas_antes
+    assert "resid" in window.df.columns
+    assert "fit" in window.df.columns
 
     # Caso negativo de segurança
     assert window.execute("genr z = ().__class__") is False
@@ -81,12 +92,16 @@ def test_gui_project_save_open_and_close_prompt(tmp_path, monkeypatch):
     erros = []
     window.error = erros.append
 
-    idx = pd.date_range("2023-01-01", periods=10, freq="MS", name="data")
-    df = pd.DataFrame({"consumo": np.arange(10, dtype=float)}, index=idx)
+    idx = pd.date_range("2023-01-01", periods=12, freq="MS", name="data")
+    df = pd.DataFrame(
+        {"consumo": np.arange(12, dtype=float) * 2.0 + 1.0, "renda": np.arange(12, dtype=float)},
+        index=idx,
+    )
     window.set_data(df)
     window.command.remember("genr dob = consumo * 2")
     assert window.execute("genr dob = consumo * 2") is True
     assert window.execute("stats consumo") is True
+    assert window.execute("ls consumo c renda") is True
     assert window.dirty is True
     assert window.windowTitle().endswith("*")
 
@@ -99,18 +114,20 @@ def test_gui_project_save_open_and_close_prompt(tmp_path, monkeypatch):
     window2.error = erros.append
     window2.load_project_from(ov_path)
     assert erros == []
-    assert list(window2.df.columns) == ["consumo", "dob"]
+    assert "consumo" in window2.df.columns
+    assert "dob" in window2.df.columns
+    assert "resid" in window2.df.columns
+    assert "fit" in window2.df.columns
     assert window2.command.history == ["genr dob = consumo * 2"]
-    assert window2.tabs.count() == 2
+    assert window2.tabs.count() == 3
+    assert isinstance(window2.tabs.widget(2), EquationWidget)
     assert window2.dirty is False
     assert not window2.windowTitle().endswith("*")
 
-    # Fecha sem mudanças: aceita sem perguntar
     ev_clean = QCloseEvent()
     window2.closeEvent(ev_clean)
     assert ev_clean.isAccepted()
 
-    # Com mudanças não salvas: cancelar impede o fechamento
     window2.mark_dirty(True)
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Cancel)
     ev_cancel = QCloseEvent()
@@ -123,7 +140,6 @@ def test_gui_open_file_dispatches_ov(tmp_path, monkeypatch):
     assert app is not None
 
     window = MainWindow()
-
     erros = []
     window.error = erros.append
 

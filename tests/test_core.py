@@ -6,6 +6,7 @@ import pytest
 from statsmodels.tsa.stattools import adfuller
 
 from openviews import data, engine, project
+from openviews.equation import EquationResult
 from openviews.expr import evaluate
 
 
@@ -49,10 +50,12 @@ def test_ols_with_expressions_matches_manual(df):
 
 
 def test_robust_ols(df):
-    kind_w, label_w, out_w = engine.run(df, "ls y c x z --white")
-    assert kind_w == "text"
+    kind_w, label_w, eq_w = engine.run(df, "ls y c x z --white")
+    assert kind_w == "equation"
+    assert isinstance(eq_w, EquationResult)
     assert "(White)" in label_w
-    assert "HC1" in out_w
+    out_w = eq_w.summary_text()
+    assert "White (HC1)" in out_w
 
     # Confere os erros padrão HC1 manualmente
     X = np.column_stack([np.ones(len(df)), df.x, df.z])
@@ -63,13 +66,13 @@ def test_robust_ols(df):
     meat = X.T @ np.diag(resid ** 2) @ X
     hc1_cov = (n / (n - k)) * XtX_inv @ meat @ XtX_inv
     se_hc1 = np.sqrt(np.diag(hc1_cov))
-    for se in se_hc1:
-        assert f"{se:.3f}" in out_w
+    np.testing.assert_allclose(eq_w.bse, se_hc1)
 
-    kind_nw, label_nw, out_nw = engine.run(df, "ls y c x z --nw")
-    assert kind_nw == "text"
+    kind_nw, label_nw, eq_nw = engine.run(df, "ls y c x z --nw")
+    assert kind_nw == "equation"
+    assert isinstance(eq_nw, EquationResult)
     assert "(NW)" in label_nw
-    assert "HAC" in out_nw
+    assert "Newey-West (HAC)" in eq_nw.summary_text()
 
 
 def test_newey_west_matches_manual(df):
@@ -84,7 +87,6 @@ def test_newey_west_matches_manual(df):
     beta = XtX_inv @ X.T @ y
     resid = y - X @ beta
 
-    # Newey-West com núcleo de Bartlett, sem correção de pequena amostra
     scores = X * resid[:, None]
     S = scores.T @ scores
     for lag in range(1, L + 1):
@@ -98,11 +100,47 @@ def test_newey_west_matches_manual(df):
     np.testing.assert_allclose(res.bse.to_numpy(), se_nw)
 
 
+def test_equation_diagnostics_forecast_and_wald(df):
+    kind, _, eq = engine.run(df, "ls y c x z")
+    assert kind == "equation"
+    assert eq.nobs == 80
+    assert "Variável dependente: y" in eq.summary_text()
+
+    for cmd in [
+        "bg 2",
+        "bp",
+        "white",
+        "arch 2",
+        "jb",
+        "vif",
+        "reset 2",
+        "chow 40",
+        "cusum",
+        "cusumsq",
+        "forecast static",
+        "wald x = 0.5",
+    ]:
+        k, _, out = engine.run(df, cmd, last_eq=eq)
+        assert k == "text"
+        assert isinstance(out, str) and len(out) > 10
+
+    # Erro sem equação prévia
+    with pytest.raises(ValueError, match="Nenhuma equação estimada"):
+        engine.run(df, "bg 2")
+
+    # Conferência numérica do RMSE da previsão
+    fc = eq.forecast("static")
+    err = np.asarray(eq.y_actual) - np.asarray(eq.fitted)
+    np.testing.assert_allclose(fc["rmse"], np.sqrt(np.mean(err ** 2)))
+    np.testing.assert_allclose(fc["mae"], np.mean(np.abs(err)))
+
+
 def test_lags_and_functions(df):
     assert evaluate("x(-1)", df).iloc[1] == df.x.iloc[0]
     np.testing.assert_allclose(evaluate("dlog(x)", df).iloc[1:], np.diff(np.log(df.x)))
-    text = engine.run(df, "ls log(y+20) c x(-1) d(z)")[2]
-    assert "No. Observations:                  79" in text
+    eq = engine.run(df, "ls log(y+20) c x(-1) d(z)")[2]
+    assert isinstance(eq, EquationResult)
+    assert eq.nobs == 79
 
 
 def test_no_arbitrary_code(df):
@@ -165,10 +203,8 @@ def test_adf_schwarz_and_aic_match_statsmodels():
 
 
 def test_gaps_and_contiguous(df):
-    # NaN só no início (gerado por d()) deve funcionar normalmente
     assert "d(y)" in engine.run(df, "adf d(y) c")[2]
 
-    # NaN no meio deve falhar nos testes de série temporal
     gapped = df.copy()
     gapped.loc[10, "y"] = np.nan
     for cmd in [
@@ -184,9 +220,8 @@ def test_gaps_and_contiguous(df):
         with pytest.raises(ValueError, match="valores faltando no meio da amostra"):
             engine.run(gapped, cmd)
 
-    # ls descarta buracos e mostra aviso
-    out = engine.run(gapped, "ls y c x z")[2]
-    assert "Aviso: a amostra tem buracos; testes de autocorrelação exigem cautela." in out
+    eq = engine.run(gapped, "ls y c x z")[2]
+    assert "Aviso: a amostra tem buracos; testes de autocorrelação exigem cautela." in eq.summary_text()
 
 
 def test_commands(df):
@@ -238,26 +273,27 @@ def test_sgs_parser():
     assert df.iloc[0, 0] == 0.42
 
 
-def test_project_roundtrip_dates_missing_and_accents(tmp_path):
-    idx = pd.date_range("2024-01-01", periods=5, freq="MS", name="data")
+def test_project_roundtrip_dates_missing_accents_and_equations(tmp_path):
+    idx = pd.date_range("2024-01-01", periods=12, freq="MS", name="data")
+    rng = np.random.default_rng(5)
     df = pd.DataFrame(
         {
-            "consumo": [10.5, np.nan, 12.0, 13.25, 14.0],
-            "produção": [100.0, 102.5, 103.0, np.nan, 108.0],
+            "consumo": np.arange(12, dtype=float) * 2 + rng.normal(0, 0.5, 12),
+            "produção": np.linspace(100.0, 120.0, 12),
         },
         index=idx,
     )
-    # Adiciona uma série derivada como genr faria
     df = engine.run(df, "genr d_consumo = d(consumo)")[2]
+    eq = engine.run(df, "ls consumo c produção")[2]
     results = [
-        {"title": "Estatísticas — descrição", "text": "Média de produção: 103,375\nAção concluída."},
+        {"title": "Estatísticas — descrição", "text": "Ação concluída."},
     ]
     history = [
         "genr d_consumo = d(consumo)",
-        "stats produção",
+        "ls consumo c produção",
     ]
     ov_path = tmp_path / "sessão_econômica.ov"
-    project.save_project(ov_path, df, results, history)
+    project.save_project(ov_path, df, results, history, equations=[eq])
 
     loaded_df, loaded_results, loaded_history, meta = project.load_project(ov_path)
     assert meta["format"] == "openviews-project"
@@ -266,8 +302,11 @@ def test_project_roundtrip_dates_missing_and_accents(tmp_path):
     pd.testing.assert_frame_equal(loaded_df, df, check_freq=False)
     assert loaded_results == results
     assert loaded_history == history
+    assert len(meta["equations"]) == 1
+    eq2 = EquationResult.from_dict(meta["equations"][0])
+    np.testing.assert_allclose(eq2.params, eq.params)
+    np.testing.assert_allclose(eq2.resid, eq.resid)
 
-    # Garante que é zip puro com meta.json e data.csv (sem pickle)
     with zipfile.ZipFile(ov_path, "r") as zf:
         assert set(zf.namelist()) == {"meta.json", "data.csv"}
 

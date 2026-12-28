@@ -2,18 +2,41 @@
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
+from scipy import stats as scipy_stats
 from PySide6.QtCore import QAbstractTableModel, Qt
 from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QMainWindow, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSplitter, QTableView, QTabWidget, QToolBar,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QTableView,
+    QTabWidget,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from . import APP_NAME, __version__, data, engine, project
+from .equation import EquationResult
 
 STYLE = """
 QMenuBar {
@@ -47,7 +70,7 @@ QToolBar::separator {
 QToolBar QToolButton {
     background-color: rgba(255, 255, 255, 0.07);
     border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 0px;
+    border-radius: 4px;
     padding: 5px 12px;
     font-weight: 500;
 }
@@ -57,6 +80,17 @@ QToolBar QToolButton:hover {
 }
 QToolBar QToolButton:pressed {
     background-color: rgba(255, 255, 255, 0.22);
+}
+QPushButton#eqBtn, QToolButton#eqBtn {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 4px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+QPushButton#eqBtn:hover, QToolButton#eqBtn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.26);
 }
 QLineEdit {
     padding: 7px 12px;
@@ -69,11 +103,19 @@ QLineEdit:focus {
 QListWidget {
     border-radius: 6px;
     border: 1px solid palette(mid);
-    padding: 3px;
+    padding: 4px;
+    outline: 0;
 }
 QListWidget::item {
-    padding: 5px 8px;
+    padding: 6px 8px;
     border-radius: 4px;
+    margin: 1px 0px;
+}
+QListWidget::item:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+}
+QListWidget::item:selected {
+    background-color: rgba(76, 154, 255, 0.28);
 }
 QTabWidget::pane {
     border: 1px solid palette(mid);
@@ -112,11 +154,13 @@ QTableView {
     border: none;
 }
 QPlainTextEdit {
-    padding: 10px 12px;
+    padding: 12px 14px;
     border: none;
 }
 QStatusBar {
-    padding: 2px 8px 6px 8px;
+    padding: 3px 10px 6px 10px;
+    font-size: 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 """
 
@@ -188,13 +232,206 @@ def ask(parent, title, fields):
     return [e.text().strip() for e in edits]
 
 
+def _make_mono_text(content):
+    widget = QPlainTextEdit(content)
+    widget.setReadOnly(True)
+    font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+    font.setPointSize(11)
+    widget.setFont(font)
+    widget.setLineWrapMode(QPlainTextEdit.NoWrap)
+    return widget
+
+
+class EquationWidget(QWidget):
+    """Aba de equação com barra de ferramentas (Saída, Gráficos, Diagnósticos, Previsão, Copiar)."""
+
+    def __init__(self, eq: EquationResult, parent=None):
+        super().__init__(parent)
+        self.eq = eq
+        self.stack = QStackedWidget()
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 6, 8, 4)
+        bar.setSpacing(6)
+
+        btn_out = QPushButton("Saída")
+        btn_out.setObjectName("eqBtn")
+        btn_out.clicked.connect(self.show_output)
+
+        btn_af = QPushButton("Real / Ajustado / Resíduo")
+        btn_af.setObjectName("eqBtn")
+        btn_af.clicked.connect(self.show_actual_fitted)
+
+        btn_diag = QToolButton()
+        btn_diag.setObjectName("eqBtn")
+        btn_diag.setText("Diagnósticos")
+        btn_diag.setPopupMode(QToolButton.InstantPopup)
+        diag_menu = QMenu(btn_diag)
+        diag_menu.addAction("Breusch-Godfrey (LM)", lambda: self.show_text_diag(eq.breusch_godfrey()["text"]))
+        diag_menu.addAction("Breusch-Pagan", lambda: self.show_text_diag(eq.breusch_pagan()["text"]))
+        diag_menu.addAction("White (heterocedasticidade)", lambda: self.show_text_diag(eq.white_test()["text"]))
+        diag_menu.addAction("ARCH-LM", lambda: self.show_text_diag(eq.arch_lm()["text"]))
+        diag_menu.addAction("Jarque-Bera (normalidade + histograma)", self.show_jarque_bera)
+        diag_menu.addAction("VIF (multicolinearidade)", lambda: self.show_text_diag(eq.vif()["text"]))
+        diag_menu.addAction("RESET de Ramsey", lambda: self.show_text_diag(eq.reset_test()["text"]))
+        diag_menu.addAction("Chow (quebra estrutural)", lambda: self.show_text_diag(eq.chow_test()["text"]))
+        diag_menu.addAction("CUSUM (bandas de 5%)", self.show_cusum)
+        diag_menu.addAction("CUSUMSQ (bandas de 5%)", self.show_cusumsq)
+        btn_diag.setMenu(diag_menu)
+
+        btn_fc = QPushButton("Previsão")
+        btn_fc.setObjectName("eqBtn")
+        btn_fc.clicked.connect(lambda: self.show_text_diag(eq.forecast("static")["text"]))
+
+        btn_copy = QPushButton("Copiar Tabela")
+        btn_copy.setObjectName("eqBtn")
+        btn_copy.clicked.connect(self.copy_table)
+
+        bar.addWidget(btn_out)
+        bar.addWidget(btn_af)
+        bar.addWidget(btn_diag)
+        bar.addWidget(btn_fc)
+        bar.addStretch(1)
+        bar.addWidget(btn_copy)
+
+        self.output_widget = _make_mono_text(eq.summary_text())
+        self.stack.addWidget(self.output_widget)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addLayout(bar)
+        layout.addWidget(self.stack)
+
+    def _set_view(self, widget):
+        while self.stack.count() > 1:
+            old = self.stack.widget(1)
+            self.stack.removeWidget(old)
+            old.deleteLater()
+        self.stack.addWidget(widget)
+        self.stack.setCurrentWidget(widget)
+
+    def show_output(self):
+        self.stack.setCurrentWidget(self.output_widget)
+
+    def show_text_diag(self, text):
+        self._set_view(_make_mono_text(text))
+
+    def copy_table(self):
+        QApplication.clipboard().setText(self.eq.summary_text())
+
+    def show_actual_fitted(self):
+        eq = self.eq
+        idx = eq._index()
+        y = np.asarray(eq.y_actual, dtype=float)
+        fit = np.asarray(eq.fitted, dtype=float)
+        resid = np.asarray(eq.resid, dtype=float)
+
+        fig = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(fig)
+        gs = fig.add_gridspec(2, 1, height_ratios=[2.2, 1.0])
+
+        ax1 = fig.add_subplot(gs[0])
+        ax1.plot(idx, y, label="Real", linewidth=1.5)
+        ax1.plot(idx, fit, linestyle="--", label="Ajustado", linewidth=1.4)
+        ax1.set_title(f"Real, Ajustado e Resíduo — {eq.dep_name}", fontsize=11)
+        ax1.legend(frameon=False)
+        ax1.grid(alpha=0.22)
+        ax1.spines[["top", "right"]].set_visible(False)
+
+        ax2 = fig.add_subplot(gs[1], sharex=ax1)
+        ax2.axhline(0, color="gray", linewidth=0.8, linestyle="--")
+        ax2.plot(idx, resid, linewidth=1.2, label="Resíduo")
+        ax2.legend(frameon=False)
+        ax2.grid(alpha=0.22)
+        ax2.spines[["top", "right"]].set_visible(False)
+
+        container = QWidget()
+        v = QVBoxLayout(container)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(NavigationToolbar2QT(canvas, container))
+        v.addWidget(canvas)
+        self._set_view(container)
+
+    def show_jarque_bera(self):
+        info = self.eq.jarque_bera()
+        e = info["resid"]
+
+        fig = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(fig)
+        ax = fig.add_subplot()
+        ax.hist(e, bins=min(20, max(8, len(e) // 6)), density=True, alpha=0.65, edgecolor="white")
+        xs = np.linspace(e.min(), e.max(), 200)
+        mu, sd = np.mean(e), np.std(e, ddof=1)
+        if sd > 0:
+            ax.plot(xs, scipy_stats.norm.pdf(xs, mu, sd), linewidth=1.6, label="Normal teórica")
+        ax.set_title(
+            f"Jarque-Bera = {info['jb_stat']:.4f} (p = {info['jb_pvalue']:.4f})  |  "
+            f"Assimetria = {info['skew']:.3f}  |  Curtose = {info['kurtosis']:.3f}",
+            fontsize=10,
+        )
+        ax.legend(frameon=False)
+        ax.grid(alpha=0.22)
+        ax.spines[["top", "right"]].set_visible(False)
+
+        container = QWidget()
+        v = QVBoxLayout(container)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(NavigationToolbar2QT(canvas, container))
+        v.addWidget(canvas)
+        v.addWidget(_make_mono_text(info["text"]))
+        self._set_view(container)
+
+    def show_cusum(self):
+        info = self.eq.cusum_test()
+        fig = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(fig)
+        ax = fig.add_subplot()
+        ax.plot(info["t"], info["cusum"], linewidth=1.5, label="CUSUM")
+        ax.plot(info["t"], info["upper"], linestyle="--", linewidth=1.1, label="Banda 5%")
+        ax.plot(info["t"], info["lower"], linestyle="--", linewidth=1.1)
+        ax.axhline(0, color="gray", linewidth=0.7)
+        ax.set_title(info["text"], fontsize=10)
+        ax.legend(frameon=False)
+        ax.grid(alpha=0.22)
+        ax.spines[["top", "right"]].set_visible(False)
+
+        container = QWidget()
+        v = QVBoxLayout(container)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(NavigationToolbar2QT(canvas, container))
+        v.addWidget(canvas)
+        self._set_view(container)
+
+    def show_cusumsq(self):
+        info = self.eq.cusumsq_test()
+        fig = Figure(layout="constrained")
+        canvas = FigureCanvasQTAgg(fig)
+        ax = fig.add_subplot()
+        ax.plot(info["t"], info["cusumsq"], linewidth=1.5, label="CUSUMSQ")
+        ax.plot(info["t"], info["upper"], linestyle="--", linewidth=1.1, label="Banda 5%")
+        ax.plot(info["t"], info["lower"], linestyle="--", linewidth=1.1)
+        ax.set_title(info["text"], fontsize=10)
+        ax.legend(frameon=False)
+        ax.grid(alpha=0.22)
+        ax.spines[["top", "right"]].set_visible(False)
+
+        container = QWidget()
+        v = QVBoxLayout(container)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(NavigationToolbar2QT(canvas, container))
+        v.addWidget(canvas)
+        self._set_view(container)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.df = None
         self.project_path = None
         self.dirty = False
-        self.resize(1120, 740)
+        self.last_eq = None
+        self.resize(1160, 760)
 
         self.series_label = QLabel("Séries (0)")
         self.series_filter = QLineEdit()
@@ -223,7 +460,7 @@ class MainWindow(QMainWindow):
         splitter = QSplitter()
         splitter.addWidget(sidebar)
         splitter.addWidget(self.tabs)
-        splitter.setSizes([220, 900])
+        splitter.setSizes([230, 930])
 
         self.command = CommandLine()
         self.command.returnPressed.connect(self.run_command)
@@ -238,7 +475,7 @@ class MainWindow(QMainWindow):
         self.build_menus()
         self.build_toolbar()
         self.update_title()
-        self.statusBar().showMessage("Abra um arquivo (Ctrl+O) ou carregue os dados de exemplo.")
+        self.update_status()
 
     def update_title(self):
         name = Path(self.project_path).name if self.project_path else None
@@ -247,9 +484,23 @@ class MainWindow(QMainWindow):
             title += " *"
         self.setWindowTitle(title)
 
+    def update_status(self, message=None):
+        if message:
+            self.statusBar().showMessage(message)
+            return
+        if self.df is None:
+            self.statusBar().showMessage("Abra um arquivo (Ctrl+O) ou carregue os dados de exemplo.")
+            return
+        proj = Path(self.project_path).name if self.project_path else "sem arquivo"
+        state = "não salvo" if self.dirty else "salvo"
+        self.statusBar().showMessage(
+            f"Projeto: {proj}  |  Amostra: {len(self.df)} obs.  |  Séries: {self.df.shape[1]}  |  {state}"
+        )
+
     def mark_dirty(self, dirty=True):
         self.dirty = dirty
         self.update_title()
+        self.update_status()
 
     def _add_closable_tab(self, widget, title):
         index = self.tabs.addTab(widget, title)
@@ -343,11 +594,12 @@ class MainWindow(QMainWindow):
         self.series.addItems(list(df.columns))
         self.series_label.setText(f"Séries ({df.shape[1]})")
         self.filter_series(self.series_filter.text())
-        self.statusBar().showMessage(f"{len(df)} observações, {df.shape[1]} séries")
+        self.update_status()
 
     def replace_data(self, df):
         while self.tabs.count() > 1:
             self.tabs.removeTab(1)
+        self.last_eq = None
         self.set_data(df)
 
     def collect_results(self):
@@ -361,24 +613,40 @@ class MainWindow(QMainWindow):
                 })
         return results
 
+    def collect_equations(self):
+        equations = []
+        for i in range(1, self.tabs.count()):
+            widget = self.tabs.widget(i)
+            if isinstance(widget, EquationWidget):
+                equations.append(widget.eq)
+        return equations
+
     def save_project_to(self, path):
         if self.df is None:
             raise ValueError("Não há dados para salvar no projeto.")
-        project.save_project(path, self.df, self.collect_results(), self.command.history)
+        project.save_project(
+            path,
+            self.df,
+            self.collect_results(),
+            self.command.history,
+            equations=self.collect_equations(),
+        )
         self.project_path = str(path)
         self.mark_dirty(False)
-        self.statusBar().showMessage(f"Projeto salvo em {self.project_path}")
 
     def load_project_from(self, path):
-        df, results, history, _ = project.load_project(path)
+        df, results, history, meta = project.load_project(path)
         self.replace_data(df)
         for item in results:
             self._add_closable_tab(self._text_widget(item["text"]), item["title"])
+        for eq_dict in meta.get("equations", []):
+            eq = EquationResult.from_dict(eq_dict)
+            self.last_eq = eq
+            self._add_closable_tab(EquationWidget(eq, self), eq.title())
         self.command.history = list(history)
         self.command.position = len(self.command.history)
         self.project_path = str(path)
         self.mark_dirty(False)
-        self.statusBar().showMessage(f"Projeto aberto: {self.project_path}")
 
     def save_project_dialog(self, save_as=False):
         if self.df is None:
@@ -456,7 +724,6 @@ class MainWindow(QMainWindow):
             self.error(f"Não consegui abrir o arquivo:\n{exc}")
 
     def load_example(self):
-        import numpy as np
         rng = np.random.default_rng(42)
         n = 120
         index = pd.date_range("2015-01-01", periods=n, freq="MS", name="data")
@@ -466,7 +733,7 @@ class MainWindow(QMainWindow):
         self.replace_data(pd.DataFrame({"consumo": consumo, "renda": renda, "juros": juros}, index=index))
         self.project_path = None
         self.mark_dirty(True)
-        self.statusBar().showMessage("Dados FICTÍCIOS de exemplo. Tente: ls consumo c renda juros")
+        self.update_status("Dados FICTÍCIOS de exemplo. Tente: ls consumo c renda juros")
 
     def import_sgs(self):
         values = ask(self, "Banco Central (SGS)", [("Código da série (433 = IPCA mensal)", "433"),
@@ -504,13 +771,17 @@ class MainWindow(QMainWindow):
 
     def save_result(self):
         widget = self.tabs.currentWidget()
-        if not isinstance(widget, QPlainTextEdit):
+        if isinstance(widget, EquationWidget):
+            text = widget.eq.summary_text()
+        elif isinstance(widget, QPlainTextEdit):
+            text = widget.toPlainText()
+        else:
             return self.error("Abra uma aba de resultado. Gráficos se salvam pelo ícone de disquete.")
         path, _ = QFileDialog.getSaveFileName(self, "Salvar resultado", "resultado.txt", "Texto (*.txt)")
         if path:
             try:
                 with open(path, "w", encoding="utf-8") as handle:
-                    handle.write(widget.toPlainText())
+                    handle.write(text)
             except OSError as exc:
                 self.error(exc)
 
@@ -622,22 +893,34 @@ class MainWindow(QMainWindow):
                 self.command.clear()
 
     def _text_widget(self, content):
-        widget = QPlainTextEdit(content)
-        widget.setReadOnly(True)
-        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-        font.setPointSize(11)
-        widget.setFont(font)
-        widget.setLineWrapMode(QPlainTextEdit.NoWrap)
-        return widget
+        return _make_mono_text(content)
+
+    def _store_eq_series(self, eq: EquationResult):
+        if self.df is None:
+            return
+        updated = self.df.copy()
+        idx = eq._index()
+        updated["resid"] = np.nan
+        updated["fit"] = np.nan
+        updated.loc[idx, "resid"] = eq.resid
+        updated.loc[idx, "fit"] = eq.fitted
+        self.set_data(updated)
 
     def execute(self, line):
         try:
-            kind, title, content = engine.run(self.df, line)
+            kind, title, content = engine.run(self.df, line, last_eq=self.last_eq)
         except Exception as exc:
             self.error(exc)
             return False
         if kind == "data":
             self.set_data(content)
+            self.mark_dirty(True)
+            return True
+        if kind == "equation":
+            self.last_eq = content
+            self._store_eq_series(content)
+            widget = EquationWidget(content, self)
+            self.tabs.setCurrentIndex(self._add_closable_tab(widget, title))
             self.mark_dirty(True)
             return True
         if kind == "forecast":

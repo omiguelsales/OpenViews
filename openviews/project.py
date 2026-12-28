@@ -9,11 +9,12 @@ import zipfile
 import pandas as pd
 
 from . import __version__
+from .equation import EquationResult
 
 PROJECT_FORMAT_VERSION = 1
 
 
-def save_project(path, df, results=None, history=None):
+def save_project(path, df, results=None, history=None, equations=None):
     """Salva sessão completa em arquivo .ov usando escrita atômica."""
     if df is None:
         raise ValueError("Não há dados para salvar no projeto.")
@@ -23,6 +24,13 @@ def save_project(path, df, results=None, history=None):
 
     is_datetime = isinstance(df.index, pd.DatetimeIndex)
     index_name = df.index.name
+
+    eq_payload = []
+    for eq in (equations or []):
+        if isinstance(eq, EquationResult):
+            eq_payload.append(eq.to_dict())
+        elif isinstance(eq, dict):
+            eq_payload.append(eq)
 
     meta = {
         "format": "openviews-project",
@@ -35,6 +43,7 @@ def save_project(path, df, results=None, history=None):
             {"title": str(item["title"]), "text": str(item["text"])}
             for item in (results or [])
         ],
+        "equations": eq_payload,
         "history": [str(cmd) for cmd in (history or [])],
     }
 

@@ -10,6 +10,7 @@ from statsmodels.tsa.api import VAR
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.stattools import acf, adfuller, coint, grangercausalitytests, pacf
 
+from .equation import EquationResult
 from .expr import evaluate, split_terms
 
 _VALID_NAME = re.compile(r"^[A-Za-z_]\w*$")
@@ -23,6 +24,18 @@ HELP_TEXT = """Comandos disponíveis:
   scat x y                      Gráfico de dispersão (2 séries)
   genr nova = expressao         Cria/atualiza uma série (ex.: genr d_ipca = d(ipca))
   ls y [c] x1 x2 [--white|--nw] Mínimos Quadrados Ordinários (HC1 ou Newey-West)
+  bg [lags]                     Teste Breusch-Godfrey (LM) na última equação
+  bp                            Teste Breusch-Pagan na última equação
+  white                         Teste de White na última equação
+  arch [lags]                   Teste ARCH-LM na última equação
+  jb                            Teste Jarque-Bera (normalidade) na última equação
+  vif                           Fator de Inflação da Variância na última equação
+  reset [power]                 Teste RESET de Ramsey na última equação
+  chow [obs]                    Teste de quebra estrutural de Chow
+  cusum                         Teste CUSUM (bandas de 5%)
+  cusumsq                       Teste CUSUMSQ (bandas de 5%)
+  forecast [static|dynamic]     Avaliação de previsão da última equação
+  wald var = valor              Teste de Wald linear na última equação
   adf y [n|c|ct] [bic|aic]      Teste ADF (padrão: c, critério Schwarz/bic)
   coint y x1 x2 ... [c|ct]      Teste de cointegração de Engle-Granger
   arima y p d q [h]             Estima ARIMA(p,d,q) e gera previsão h passos (IC 95%)
@@ -219,16 +232,15 @@ def fit_ols(df, args):
 
 
 def _ols(df, args):
-    res, dep, _, cov_type, gaps = fit_ols(df, args)
-    label = f"MQO {dep}"
-    if cov_type == "HC1":
-        label += " (White)"
-    elif cov_type == "HAC":
-        label += " (NW)"
-    text = res.summary().as_text()
-    if gaps:
-        text = "Aviso: a amostra tem buracos; testes de autocorrelação exigem cautela.\n\n" + text
-    return "text", label, text
+    res, dep, regs, cov_type, gaps = fit_ols(df, args)
+    eq = EquationResult.from_statsmodels(res, dep, regs, cov_type, gaps)
+    return "equation", eq.title(), eq
+
+
+def _require_eq(last_eq):
+    if last_eq is None:
+        raise ValueError("Nenhuma equação estimada. Rode um comando 'ls' primeiro.")
+    return last_eq
 
 
 def _adf(df, args):
@@ -440,7 +452,6 @@ def _var(df, args):
         lines.append(f"{'':<18}" + "".join(f"{f'[{tvals.loc[row, n]:.3f}]':>{col_w}}" for n in names))
         lines.append("")
 
-    # Estatísticas por equação (estilo EViews)
     lines.append("-" * len(header))
     y_actual = res.endog[lags:]
     resid = res.resid.values
@@ -592,7 +603,7 @@ def _granger(df, args):
     return "text", f"Granger {x_name}->{y_name}", "\n".join(lines)
 
 
-def run(df, line):
+def run(df, line, last_eq=None):
     line = line.strip()
     if not line:
         raise ValueError("Digite um comando.")
@@ -602,6 +613,39 @@ def run(df, line):
 
     if cmd == "help":
         return "text", "Ajuda", HELP_TEXT
+
+    if cmd in ("bg", "bp", "white", "arch", "jb", "vif", "reset", "chow", "cusum", "cusumsq", "forecast", "wald"):
+        eq = _require_eq(last_eq)
+        if cmd == "bg":
+            lags = int(args[0]) if args else 2
+            return "text", "Breusch-Godfrey", eq.breusch_godfrey(lags)["text"]
+        if cmd == "bp":
+            return "text", "Breusch-Pagan", eq.breusch_pagan()["text"]
+        if cmd == "white":
+            return "text", "White", eq.white_test()["text"]
+        if cmd == "arch":
+            lags = int(args[0]) if args else 1
+            return "text", "ARCH-LM", eq.arch_lm(lags)["text"]
+        if cmd == "jb":
+            return "text", "Jarque-Bera", eq.jarque_bera()["text"]
+        if cmd == "vif":
+            return "text", "VIF", eq.vif()["text"]
+        if cmd == "reset":
+            power = int(args[0]) if args else 2
+            return "text", "RESET", eq.reset_test(power)["text"]
+        if cmd == "chow":
+            bidx = int(args[0]) if args else None
+            return "text", "Chow", eq.chow_test(bidx)["text"]
+        if cmd == "cusum":
+            return "text", "CUSUM", eq.cusum_test()["text"]
+        if cmd == "cusumsq":
+            return "text", "CUSUMSQ", eq.cusumsq_test()["text"]
+        if cmd == "forecast":
+            mode = args[0] if args else "static"
+            return "text", f"Previsão ({mode})", eq.forecast(mode)["text"]
+        if cmd == "wald":
+            restriction = line[len(parts[0]):].strip()
+            return "text", "Wald", eq.wald_test(restriction)["text"]
 
     _require_df(df)
 
