@@ -1,8 +1,9 @@
 import numpy as np
 import pandas as pd
 import pytest
+from statsmodels.tsa.stattools import adfuller
 
-from openviews import data, engine, models
+from openviews import data, engine
 from openviews.expr import evaluate
 
 
@@ -15,13 +16,34 @@ def df():
 
 
 def test_ols_matches_matrix_formula(df):
-    res = models.ols(df, ["y", "c", "x", "z"])[0]
+    res, dep, regs, cov_type, gaps = engine.fit_ols(df, ["y", "c", "x", "z"])
+    assert dep == "y"
+    assert regs == ["c", "x", "z"]
+    assert cov_type == "nonrobust"
+    assert not gaps
+
     X = np.column_stack([np.ones(len(df)), df.x, df.z])
-    beta = np.linalg.solve(X.T @ X, X.T @ df.y)
-    resid = df.y - X @ beta
+    y = df.y.to_numpy()
+    beta = np.linalg.solve(X.T @ X, X.T @ y)
+    resid = y - X @ beta
     se = np.sqrt(np.diag(np.linalg.inv(X.T @ X)) * (resid @ resid) / (len(df) - 3))
-    np.testing.assert_allclose(res.params, beta)
-    np.testing.assert_allclose(res.bse, se)
+    np.testing.assert_allclose(res.params.to_numpy(), beta)
+    np.testing.assert_allclose(res.bse.to_numpy(), se)
+
+
+def test_ols_with_expressions_matches_manual(df):
+    res, dep, regs, _, gaps = engine.fit_ols(df, ["d(y)", "c", "d(x)", "z(-1)"])
+    assert dep == "d(y)"
+    assert regs == ["c", "d(x)", "z(-1)"]
+    assert not gaps
+    assert int(res.nobs) == len(df) - 1
+
+    dy = df["y"].diff().iloc[1:].to_numpy()
+    dx = df["x"].diff().iloc[1:].to_numpy()
+    z_lag = df["z"].shift(1).iloc[1:].to_numpy()
+    X = np.column_stack([np.ones(len(dy)), dx, z_lag])
+    beta = np.linalg.solve(X.T @ X, X.T @ dy)
+    np.testing.assert_allclose(res.params.to_numpy(), beta)
 
 
 def test_robust_ols(df):
@@ -46,6 +68,32 @@ def test_robust_ols(df):
     assert kind_nw == "text"
     assert "(NW)" in label_nw
     assert "HAC" in out_nw
+
+
+def test_newey_west_matches_manual(df):
+    res, _, _, cov_type, _ = engine.fit_ols(df, ["y", "c", "x", "z", "--nw"])
+    assert cov_type == "HAC"
+
+    X = np.column_stack([np.ones(len(df)), df.x.to_numpy(), df.z.to_numpy()])
+    y = df.y.to_numpy()
+    n = len(y)
+    L = max(1, int(np.floor(4 * (n / 100) ** (2 / 9))))
+    XtX_inv = np.linalg.inv(X.T @ X)
+    beta = XtX_inv @ X.T @ y
+    resid = y - X @ beta
+
+    # Newey-West com núcleo de Bartlett, sem correção de pequena amostra
+    scores = X * resid[:, None]
+    S = scores.T @ scores
+    for lag in range(1, L + 1):
+        weight = 1.0 - lag / (L + 1)
+        gamma = scores[lag:].T @ scores[:-lag]
+        S = S + weight * (gamma + gamma.T)
+    nw_cov = XtX_inv @ S @ XtX_inv
+    se_nw = np.sqrt(np.diag(nw_cov))
+
+    np.testing.assert_allclose(res.params.to_numpy(), beta)
+    np.testing.assert_allclose(res.bse.to_numpy(), se_nw)
 
 
 def test_lags_and_functions(df):
@@ -87,6 +135,56 @@ def test_genr_and_expressions_everywhere(df):
 
     with pytest.raises(ValueError, match="Série não encontrada: nao_existe"):
         engine.run(df, "ls y c nao_existe")
+
+
+def test_adf_schwarz_and_aic_match_statsmodels():
+    rng = np.random.default_rng(123)
+    n = 120
+    rw = np.cumsum(rng.normal(0, 1, n))
+    ar1 = np.zeros(n)
+    for t in range(1, n):
+        ar1[t] = 0.6 * ar1[t - 1] + rng.normal(0, 1)
+    syn = pd.DataFrame({"rw": rw, "ar1": ar1})
+
+    for col in ("rw", "ar1"):
+        for crit_cmd, autolag, label in [("bic", "BIC", "Schwarz"), ("aic", "AIC", "AIC")]:
+            cmd = f"adf {col} c" if crit_cmd == "bic" else f"adf {col} c aic"
+            out = engine.run(syn, cmd)[2]
+            stat, pvalue, usedlag, _, _, _ = adfuller(
+                syn[col], regression="c", autolag=autolag, result_object=False
+            )
+            assert f"critério: {label}" in out
+            assert f"Defasagens ({label}): {usedlag}" in out
+            assert f"{stat:.4f}" in out
+            assert f"{pvalue:.4f}" in out
+
+    with pytest.raises(ValueError):
+        engine.run(syn, "adf rw c invalido")
+
+
+def test_gaps_and_contiguous(df):
+    # NaN só no início (gerado por d()) deve funcionar normalmente
+    assert "d(y)" in engine.run(df, "adf d(y) c")[2]
+
+    # NaN no meio deve falhar nos testes de série temporal
+    gapped = df.copy()
+    gapped.loc[10, "y"] = np.nan
+    for cmd in [
+        "adf y c",
+        "arima y 1 0 0 4",
+        "correl y 10",
+        "coint y x z",
+        "var y x 1",
+        "irf y x 1 4",
+        "fevd y x 1 4",
+        "granger y x 2",
+    ]:
+        with pytest.raises(ValueError, match="valores faltando no meio da amostra"):
+            engine.run(gapped, cmd)
+
+    # ls descarta buracos e mostra aviso
+    out = engine.run(gapped, "ls y c x z")[2]
+    assert "Aviso: a amostra tem buracos; testes de autocorrelação exigem cautela." in out
 
 
 def test_commands(df):

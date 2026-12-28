@@ -67,15 +67,19 @@ CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os no
 Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
 Ao importar do Banco Central (SGS), as séries são juntadas automaticamente pela data.
 
-## Novidades da v0.3.0
+## Novidades da 0.3.1 e da 0.3.2
 
-- Gráfico da previsão do ARIMA com banda de confiança de 95% (`arima`)
-- Correlograma (ACF/PACF) com tabela Ljung-Box e gráficos lado a lado (`correl`)
-- Estimação de modelos VAR no estilo EViews com critérios de seleção de defasagem (`AIC`, `BIC/SC`, `HQIC`, `FPE`) e estatísticas por equação (`var`)
-- Função Impulso-Resposta (`irf`) com tabela e grade de gráficos (banda de 95%)
-- Decomposição da Variância do Erro de Previsão (`fevd`) em valores percentuais
-- Teste de Causalidade de Granger (`granger`) com decisão automática a 5%
-- Refinamentos de interface: botões quadrados na barra de ferramentas, filtro de busca na lista de séries, duplo clique para plotar e abas com botão `×` alinhado
+- Expressões (`log()`, `exp()`, `sqrt()`, `abs()`, `d()`, `dlog()`, `^` e defasagens como `x(-1)`) aceitas em todos os comandos de séries.
+- Remoção total de `eval()` em `genr`: agora usa exclusivamente o avaliador seguro baseado em `ast` (`expr.evaluate`), com validação de nomes e bloqueio de nomes reservados.
+- ADF com critério de seleção de defasagens **Schwarz (`bic`)** por padrão (`adf y [n|c|ct] [bic|aic]`), no mesmo padrão do EViews.
+- Aviso automático de buracos na amostra no `ls` e validação de amostra contínua nos testes de séries temporais (`adf`, `arima`, `correl`, `coint`, `var`, `irf`, `fevd`, `granger`).
+- Testes automáticos no GitHub Actions (Linux, macOS e Windows) e teste de fumaça da interface gráfica (`tests/test_gui.py`).
+
+## Rodar os testes
+
+```bash
+~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q
+```
 
 ## O que ainda não tem
 

@@ -1,5 +1,6 @@
 """Motor de comandos e estimação econométrica."""
 import re
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -22,7 +23,7 @@ HELP_TEXT = """Comandos disponíveis:
   scat x y                      Gráfico de dispersão (2 séries)
   genr nova = expressao         Cria/atualiza uma série (ex.: genr d_ipca = d(ipca))
   ls y [c] x1 x2 [--white|--nw] Mínimos Quadrados Ordinários (HC1 ou Newey-West)
-  adf y [n|c|ct]                Teste de raiz unitária Augmented Dickey-Fuller
+  adf y [n|c|ct] [bic|aic]      Teste ADF (padrão: c, critério Schwarz/bic)
   coint y x1 x2 ... [c|ct]      Teste de cointegração de Engle-Granger
   arima y p d q [h]             Estima ARIMA(p,d,q) e gera previsão h passos (IC 95%)
   correl y [lags]               Correlograma ACF/PACF + tabela Ljung-Box
@@ -48,10 +49,51 @@ def _eval_frame(df, terms):
     return pd.DataFrame(cols, index=df.index)
 
 
+def _contiguous(series, nome):
+    """Remove NaN apenas no início e no fim; erro se houver buraco no meio."""
+    if series.isna().all():
+        raise ValueError(f"A série '{nome}' não tem observações válidas.")
+    first = series.first_valid_index()
+    last = series.last_valid_index()
+    trimmed = series.loc[first:last]
+    if trimmed.isna().any():
+        raise ValueError(
+            f"A série '{nome}' tem valores faltando no meio da amostra. "
+            "Este teste exige amostra contínua."
+        )
+    return trimmed
+
+
+def _contiguous_frame(df, names):
+    """Avalia várias séries e exige amostra contínua conjunta após remover bordas."""
+    frame = _eval_frame(df, names)
+    valid = frame.notna().all(axis=1)
+    if not valid.any():
+        raise ValueError("Não há observações completas para essas séries.")
+    first = valid[valid].index[0]
+    last = valid[valid].index[-1]
+    trimmed = frame.loc[first:last]
+    if trimmed.isna().any().any():
+        for col in trimmed.columns:
+            if trimmed[col].isna().any():
+                raise ValueError(
+                    f"A série '{col}' tem valores faltando no meio da amostra. "
+                    "Este teste exige amostra contínua."
+                )
+    return trimmed
+
+
+def _has_gaps(mask):
+    pos = np.flatnonzero(mask)
+    if len(pos) == 0:
+        return False
+    return (pos[-1] - pos[0] + 1) != len(pos)
+
+
 def _fit_var_helper(df, names, lags=None):
     if len(names) < 2:
         raise ValueError("O modelo VAR precisa de pelo menos 2 séries.")
-    sub = _eval_frame(df, names).dropna()
+    sub = _contiguous_frame(df, names)
     if len(sub) < len(names) * 3 + 5:
         raise ValueError("Poucas observações válidas para estimar o VAR.")
     model = VAR(sub)
@@ -117,7 +159,8 @@ def _genr(df, expr_str):
     return "data", name, out
 
 
-def _ols(df, args):
+def fit_ols(df, args):
+    """Faz o parse dos argumentos e estima MQO. Retorna (res, dep, regs, cov_type, has_gaps)."""
     cov_type = "nonrobust"
     clean_args = []
     for tok in args:
@@ -148,12 +191,15 @@ def _ols(df, args):
     y_s = evaluate(dep, df).rename(dep)
     data_cols = [y_s]
     x_cols = []
-    for i, r in enumerate(x_names):
+    for r in x_names:
         s = evaluate(r, df).rename(r)
         data_cols.append(s)
         x_cols.append(r)
 
-    sub = pd.concat(data_cols, axis=1).dropna()
+    full = pd.concat(data_cols, axis=1)
+    mask = full.notna().all(axis=1).to_numpy()
+    gaps = _has_gaps(mask)
+    sub = full[mask]
     if len(sub) < len(x_names) + (2 if has_const else 1):
         raise ValueError("Poucas observações válidas para estimar o modelo.")
 
@@ -169,31 +215,47 @@ def _ols(df, args):
     else:
         res = model.fit(cov_type=cov_type)
 
+    return res, dep, regs, cov_type, gaps
+
+
+def _ols(df, args):
+    res, dep, _, cov_type, gaps = fit_ols(df, args)
     label = f"MQO {dep}"
     if cov_type == "HC1":
         label += " (White)"
     elif cov_type == "HAC":
         label += " (NW)"
-    return "text", label, res.summary().as_text()
+    text = res.summary().as_text()
+    if gaps:
+        text = "Aviso: a amostra tem buracos; testes de autocorrelação exigem cautela.\n\n" + text
+    return "text", label, text
 
 
 def _adf(df, args):
     if not args:
-        raise ValueError("Uso: adf serie [n|c|ct]")
+        raise ValueError("Uso: adf serie [n|c|ct] [bic|aic]")
     name = args[0]
     reg = args[1].lower() if len(args) > 1 else "c"
     if reg not in ("n", "c", "ct"):
         raise ValueError("Especificação inválida para ADF. Use: n, c ou ct.")
-    series = evaluate(name, df).dropna()
+    crit_arg = args[2].lower() if len(args) > 2 else "bic"
+    if crit_arg not in ("bic", "aic"):
+        raise ValueError("Critério inválido para ADF. Use: bic (Schwarz) ou aic.")
+    autolag = "BIC" if crit_arg == "bic" else "AIC"
+    crit_label = "Schwarz" if crit_arg == "bic" else "AIC"
+
+    series = _contiguous(evaluate(name, df), name)
     if len(series) < 10:
         raise ValueError("Poucas observações válidas para o teste ADF.")
-    stat, pvalue, usedlag, nobs, crit, _ = adfuller(series, regression=reg, autolag="AIC")
+    stat, pvalue, usedlag, nobs, crit, _ = adfuller(
+        series, regression=reg, autolag=autolag, result_object=False
+    )
     lines = [
-        f"Teste ADF — {name} (regressão: {reg})",
-        "-" * 44,
+        f"Teste ADF — {name} (regressão: {reg}, critério: {crit_label})",
+        "-" * 52,
         f"Estatística t:      {stat:.4f}",
         f"p-valor:            {pvalue:.4f}",
-        f"Defasagens (AIC):   {usedlag}",
+        f"Defasagens ({crit_label}): {usedlag}",
         f"Observações:        {nobs}",
         "",
         "Valores críticos:",
@@ -214,7 +276,7 @@ def _coint(df, args):
         names = args
     if len(names) < 2:
         raise ValueError("Informe pelo menos 2 séries para o teste de cointegração.")
-    sub = _eval_frame(df, names).dropna()
+    sub = _contiguous_frame(df, names)
     if len(sub) < 15:
         raise ValueError("Poucas observações válidas para cointegração.")
     stat, pvalue, crit = coint(sub.iloc[:, 0], sub.iloc[:, 1:], trend=trend)
@@ -245,7 +307,7 @@ def _arima(df, args):
     if steps < 1:
         raise ValueError("O número de passos de previsão deve ser >= 1.")
 
-    series = evaluate(name, df).dropna()
+    series = _contiguous(evaluate(name, df), name)
     if len(series) < max(p, d, q) + 10:
         raise ValueError("Poucas observações válidas para estimar o ARIMA.")
 
@@ -257,7 +319,9 @@ def _arima(df, args):
     lower, upper = ci.iloc[:, 0], ci.iloc[:, 1]
 
     if isinstance(series.index, pd.DatetimeIndex):
-        freq = pd.infer_freq(series.index)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            freq = pd.infer_freq(series.index)
         if freq:
             future_idx = pd.date_range(series.index[-1], periods=steps + 1, freq=freq)[1:]
             mean.index = lower.index = upper.index = future_idx
@@ -295,7 +359,7 @@ def _correl(df, args):
     if nlags < 1:
         raise ValueError("O número de defasagens precisa ser >= 1.")
 
-    series = evaluate(name, df).dropna()
+    series = _contiguous(evaluate(name, df), name)
     nlags = min(nlags, max(1, len(series) // 2 - 1))
     acf_vals = acf(series, nlags=nlags, fft=False)[1:]
     pacf_vals = pacf(series, nlags=nlags, method="ywm")[1:]
@@ -508,7 +572,7 @@ def _granger(df, args):
     if maxlag < 1:
         raise ValueError("maxlag precisa ser >= 1.")
 
-    sub = _eval_frame(df, [y_name, x_name]).dropna()
+    sub = _contiguous_frame(df, [y_name, x_name])
     if len(sub) < maxlag * 3 + 5:
         raise ValueError("Poucas observações válidas para o teste de Granger.")
 
