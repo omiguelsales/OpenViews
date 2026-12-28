@@ -1,4 +1,6 @@
 """Motor de comandos e estimação econométrica."""
+import re
+
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -7,13 +9,18 @@ from statsmodels.tsa.api import VAR
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.stattools import acf, adfuller, coint, grangercausalitytests, pacf
 
+from .expr import evaluate, split_terms
+
+_VALID_NAME = re.compile(r"^[A-Za-z_]\w*$")
+_RESERVED_NAMES = {"c", "log", "exp", "sqrt", "abs", "d", "dlog"}
+
 HELP_TEXT = """Comandos disponíveis:
 
   stats y1 y2 ...               Estatísticas descritivas
   corr y1 y2 ...                Matriz de correlação
   plot y1 y2 ...                Gráfico de linha
   scat x y                      Gráfico de dispersão (2 séries)
-  genr nova = expressao         Cria/atualiza uma série (ex.: genr d_ipca = ipca.diff())
+  genr nova = expressao         Cria/atualiza uma série (ex.: genr d_ipca = d(ipca))
   ls y [c] x1 x2 [--white|--nw] Mínimos Quadrados Ordinários (HC1 ou Newey-West)
   adf y [n|c|ct]                Teste de raiz unitária Augmented Dickey-Fuller
   coint y x1 x2 ... [c|ct]      Teste de cointegração de Engle-Granger
@@ -32,17 +39,19 @@ def _require_df(df):
         raise ValueError("Nenhuma base carregada. Abra um arquivo ou importe uma série.")
 
 
-def _require_cols(df, names):
-    missing = [n for n in names if n not in df.columns]
-    if missing:
-        raise ValueError(f"Série(s) não encontrada(s): {', '.join(missing)}")
+def _eval_frame(df, terms):
+    """Avalia cada termo com expr.evaluate e monta um DataFrame mantendo o índice."""
+    cols = {}
+    for t in terms:
+        s = evaluate(t, df)
+        cols[t] = s.rename(t)
+    return pd.DataFrame(cols, index=df.index)
 
 
 def _fit_var_helper(df, names, lags=None):
     if len(names) < 2:
         raise ValueError("O modelo VAR precisa de pelo menos 2 séries.")
-    _require_cols(df, names)
-    sub = df[names].dropna()
+    sub = _eval_frame(df, names).dropna()
     if len(sub) < len(names) * 3 + 5:
         raise ValueError("Poucas observações válidas para estimar o VAR.")
     model = VAR(sub)
@@ -60,9 +69,9 @@ def _fit_var_helper(df, names, lags=None):
 
 def _stats(df, args):
     names = args or list(df.columns)
-    _require_cols(df, names)
-    desc = df[names].describe().T
-    desc["missing"] = df[names].isna().sum()
+    sub = _eval_frame(df, names)
+    desc = sub.describe().T
+    desc["missing"] = sub.isna().sum()
     return "text", "Estatísticas", desc.to_string(float_format=lambda v: f"{v:.4f}")
 
 
@@ -70,24 +79,22 @@ def _corr(df, args):
     names = args or list(df.columns)
     if len(names) < 2:
         raise ValueError("Informe pelo menos 2 séries para calcular a correlação.")
-    _require_cols(df, names)
-    mat = df[names].corr()
+    mat = _eval_frame(df, names).corr()
     return "text", "Correlação", mat.to_string(float_format=lambda v: f"{v:.4f}")
 
 
 def _plot(df, args):
     if not args:
         raise ValueError("Uso: plot y1 [y2 ...]")
-    _require_cols(df, args)
+    series_list = [evaluate(n, df).rename(n) for n in args]
     title = "Gráfico" if len(args) == 1 else f"Gráfico ({len(args)})"
-    return "line", title, [df[n] for n in args]
+    return "line", title, series_list
 
 
 def _scat(df, args):
     if len(args) != 2:
         raise ValueError("Uso: scat x y")
-    _require_cols(df, args)
-    sub = df[args].dropna()
+    sub = _eval_frame(df, args).dropna()
     return "scat", f"Dispersão {args[0]} x {args[1]}", (sub[args[0]], sub[args[1]])
 
 
@@ -95,21 +102,23 @@ def _genr(df, expr_str):
     if "=" not in expr_str:
         raise ValueError("Uso: genr nova_serie = expressao")
     left, right = expr_str.split("=", 1)
-    name = left.strip()
+    name = left.strip().lower()
     formula = right.strip()
     if not name:
         raise ValueError("Informe o nome da nova série antes de '='.")
+    if not _VALID_NAME.match(name):
+        raise ValueError(f"Nome de série inválido: '{name}'. Use apenas letras, números e _, começando por letra ou _.")
+    if name in _RESERVED_NAMES:
+        raise ValueError(f"O nome '{name}' é reservado e não pode ser usado como nome de série.")
+    if not formula:
+        raise ValueError("Informe a expressão após '='.")
     out = df.copy()
-    env = {col: out[col] for col in out.columns}
-    env.update({"np": np, "pd": pd, "log": np.log, "exp": np.exp, "sqrt": np.sqrt, "abs": np.abs})
-    result = eval(formula, {"__builtins__": {}}, env)
-    out[name] = result if isinstance(result, pd.Series) else pd.Series(result, index=out.index)
+    out[name] = evaluate(formula, out)
     return "data", name, out
 
 
 def _ols(df, args):
     cov_type = "nonrobust"
-    cov_kwds = None
     clean_args = []
     for tok in args:
         low = tok.lower()
@@ -117,7 +126,6 @@ def _ols(df, args):
             cov_type = "HC1"
         elif low in ("--nw", "--hac"):
             cov_type = "HAC"
-            cov_kwds = {"maxlags": 4}
         else:
             clean_args.append(tok)
 
@@ -134,18 +142,33 @@ def _ols(df, args):
         else:
             x_names.append(r)
 
-    _require_cols(df, [dep] + x_names)
-    sub = df[[dep] + x_names].dropna()
+    if len(x_names) != len(set(x_names)):
+        raise ValueError("Há regressores repetidos na equação.")
+
+    y_s = evaluate(dep, df).rename(dep)
+    data_cols = [y_s]
+    x_cols = []
+    for i, r in enumerate(x_names):
+        s = evaluate(r, df).rename(r)
+        data_cols.append(s)
+        x_cols.append(r)
+
+    sub = pd.concat(data_cols, axis=1).dropna()
     if len(sub) < len(x_names) + (2 if has_const else 1):
         raise ValueError("Poucas observações válidas para estimar o modelo.")
 
-    y = sub[dep]
-    X = sub[x_names] if x_names else pd.DataFrame(index=sub.index)
+    y = sub.iloc[:, 0]
+    X = sub.iloc[:, 1:] if x_cols else pd.DataFrame(index=sub.index)
     if has_const:
         X = sm.add_constant(X, has_constant="add")
 
     model = sm.OLS(y, X)
-    res = model.fit(cov_type=cov_type, cov_kwds=cov_kwds) if cov_kwds else model.fit(cov_type=cov_type)
+    if cov_type == "HAC":
+        maxlags = max(1, int(np.floor(4 * (len(sub) / 100) ** (2 / 9))))
+        res = model.fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
+    else:
+        res = model.fit(cov_type=cov_type)
+
     label = f"MQO {dep}"
     if cov_type == "HC1":
         label += " (White)"
@@ -158,11 +181,10 @@ def _adf(df, args):
     if not args:
         raise ValueError("Uso: adf serie [n|c|ct]")
     name = args[0]
-    _require_cols(df, [name])
     reg = args[1].lower() if len(args) > 1 else "c"
     if reg not in ("n", "c", "ct"):
         raise ValueError("Especificação inválida para ADF. Use: n, c ou ct.")
-    series = df[name].dropna()
+    series = evaluate(name, df).dropna()
     if len(series) < 10:
         raise ValueError("Poucas observações válidas para o teste ADF.")
     stat, pvalue, usedlag, nobs, crit, _ = adfuller(series, regression=reg, autolag="AIC")
@@ -192,11 +214,10 @@ def _coint(df, args):
         names = args
     if len(names) < 2:
         raise ValueError("Informe pelo menos 2 séries para o teste de cointegração.")
-    _require_cols(df, names)
-    sub = df[names].dropna()
+    sub = _eval_frame(df, names).dropna()
     if len(sub) < 15:
         raise ValueError("Poucas observações válidas para cointegração.")
-    stat, pvalue, crit = coint(sub[names[0]], sub[names[1:]], trend=trend)
+    stat, pvalue, crit = coint(sub.iloc[:, 0], sub.iloc[:, 1:], trend=trend)
     lines = [
         f"Teste de Cointegração Engle-Granger (trend: {trend})",
         f"Variáveis: {', '.join(names)}",
@@ -216,7 +237,6 @@ def _arima(df, args):
     if len(args) < 4:
         raise ValueError("Uso: arima serie p d q [passos]")
     name = args[0]
-    _require_cols(df, [name])
     try:
         p, d, q = int(args[1]), int(args[2]), int(args[3])
         steps = int(args[4]) if len(args) > 4 else 12
@@ -225,7 +245,7 @@ def _arima(df, args):
     if steps < 1:
         raise ValueError("O número de passos de previsão deve ser >= 1.")
 
-    series = df[name].dropna()
+    series = evaluate(name, df).dropna()
     if len(series) < max(p, d, q) + 10:
         raise ValueError("Poucas observações válidas para estimar o ARIMA.")
 
@@ -271,12 +291,11 @@ def _correl(df, args):
     if not args:
         raise ValueError("Uso: correl serie [defasagens]")
     name = args[0]
-    _require_cols(df, [name])
     nlags = int(args[1]) if len(args) > 1 else 20
     if nlags < 1:
         raise ValueError("O número de defasagens precisa ser >= 1.")
 
-    series = df[name].dropna()
+    series = evaluate(name, df).dropna()
     nlags = min(nlags, max(1, len(series) // 2 - 1))
     acf_vals = acf(series, nlags=nlags, fft=False)[1:]
     pacf_vals = pacf(series, nlags=nlags, method="ywm")[1:]
@@ -485,18 +504,17 @@ def _granger(df, args):
     if len(args) < 2:
         raise ValueError("Uso: granger y x [maxlag]")
     y_name, x_name = args[0], args[1]
-    _require_cols(df, [y_name, x_name])
     maxlag = int(args[2]) if len(args) > 2 else 4
     if maxlag < 1:
         raise ValueError("maxlag precisa ser >= 1.")
 
-    sub = df[[y_name, x_name]].dropna()
+    sub = _eval_frame(df, [y_name, x_name]).dropna()
     if len(sub) < maxlag * 3 + 5:
         raise ValueError("Poucas observações válidas para o teste de Granger.")
 
     result = grangercausalitytests(sub[[y_name, x_name]], maxlag=maxlag)
     lines = [
-        f"Teste de Causalidade de Granger",
+        "Teste de Causalidade de Granger",
         f"H0: {x_name} NÃO Granger-causa {y_name}",
         "",
         f"{'Lag':>4} {'F-Stat':>12} {'p-valor':>12} {'Decisão (5%)':>16}",
@@ -514,7 +532,7 @@ def run(df, line):
     line = line.strip()
     if not line:
         raise ValueError("Digite um comando.")
-    parts = line.split()
+    parts = split_terms(line)
     cmd = parts[0].lower()
     args = parts[1:]
 

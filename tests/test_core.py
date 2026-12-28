@@ -25,22 +25,68 @@ def test_ols_matches_matrix_formula(df):
 
 
 def test_robust_ols(df):
-    out_w = engine.run(df, "ls y c x z --white")[2]
-    assert "White (HC1)" in out_w
-    out_nw = engine.run(df, "ls y c x z --nw")[2]
-    assert "Newey-West (HAC" in out_nw
+    kind_w, label_w, out_w = engine.run(df, "ls y c x z --white")
+    assert kind_w == "text"
+    assert "(White)" in label_w
+    assert "HC1" in out_w
+
+    # Confere os erros padrão HC1 manualmente
+    X = np.column_stack([np.ones(len(df)), df.x, df.z])
+    n, k = X.shape
+    XtX_inv = np.linalg.inv(X.T @ X)
+    beta = XtX_inv @ X.T @ df.y.to_numpy()
+    resid = df.y.to_numpy() - X @ beta
+    meat = X.T @ np.diag(resid ** 2) @ X
+    hc1_cov = (n / (n - k)) * XtX_inv @ meat @ XtX_inv
+    se_hc1 = np.sqrt(np.diag(hc1_cov))
+    for se in se_hc1:
+        assert f"{se:.3f}" in out_w
+
+    kind_nw, label_nw, out_nw = engine.run(df, "ls y c x z --nw")
+    assert kind_nw == "text"
+    assert "(NW)" in label_nw
+    assert "HAC" in out_nw
 
 
 def test_lags_and_functions(df):
     assert evaluate("x(-1)", df).iloc[1] == df.x.iloc[0]
     np.testing.assert_allclose(evaluate("dlog(x)", df).iloc[1:], np.diff(np.log(df.x)))
     text = engine.run(df, "ls log(y+20) c x(-1) d(z)")[2]
-    assert "Observações: 79" in text
+    assert "No. Observations:                  79" in text
 
 
 def test_no_arbitrary_code(df):
     with pytest.raises(ValueError):
         evaluate("__import__('os').system('ls')", df)
+    for cmd in [
+        "genr z = ().__class__",
+        "genr z = __import__('os')",
+        "genr z = np.sum(x)",
+    ]:
+        with pytest.raises(ValueError):
+            engine.run(df, cmd)
+
+
+def test_genr_and_expressions_everywhere(df):
+    out_df = engine.run(df, "genr w = x^2")[2]
+    np.testing.assert_allclose(out_df["w"], df["x"] ** 2)
+
+    out_df = engine.run(df, "genr dx = d(x)")[2]
+    np.testing.assert_allclose(out_df["dx"].iloc[1:], np.diff(df["x"]))
+
+    out_df = engine.run(df, "genr dlx = dlog(x)")[2]
+    np.testing.assert_allclose(out_df["dlx"].iloc[1:], np.diff(np.log(df["x"])))
+
+    out_df = engine.run(df, "genr lx1 = x(-1)")[2]
+    assert out_df["lx1"].iloc[1] == df["x"].iloc[0]
+
+    assert "d(x)" in engine.run(df, "adf d(x) ct")[2]
+    assert "d(x)" in engine.run(df, "stats d(x) dlog(x)")[2]
+    assert engine.run(df, "plot d(x) y")[2][0].name == "d(x)"
+    assert engine.run(df, "arima d(y) 1 0 0 6")[0] == "forecast"
+
+    with pytest.raises(ValueError, match="Série não encontrada: nao_existe"):
+        engine.run(df, "ls y c nao_existe")
 
 
 def test_commands(df):
@@ -54,18 +100,19 @@ def test_commands(df):
 def test_coint(df):
     out = engine.run(df, "coint y x z")[2]
     assert "Engle-Granger" in out
-    assert "p-valor (MacKinnon)" in out
+    assert "p-valor:" in out
     out_ct = engine.run(df, "coint y x z ct")[2]
-    assert "constante e tendência" in out_ct
+    assert "trend: ct" in out_ct
     with pytest.raises(ValueError):
         engine.run(df, "coint y")
 
 
 def test_arima(df):
-    out = engine.run(df, "arima y 1 0 1 6")[2]
-    assert "ARIMA(1,0,1)" in out
-    assert "Previsão (6 passos à frente, IC 95%)" in out
-    assert "t+6" in out
+    kind, label, (text, plot_data) = engine.run(df, "arima y 1 0 1 6")
+    assert kind == "forecast"
+    assert "ARIMA(1,0,1)" in label
+    assert "Previsão (6 passos — IC 95%)" in text
+    assert len(plot_data["mean"]) == 6
     with pytest.raises(ValueError):
         engine.run(df, "arima y 1 0")
 
