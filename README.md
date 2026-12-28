@@ -1,8 +1,8 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.5.0**.
+Programa de econometria de código aberto (GPL-3). Versão **0.6.1**.
 
-Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
+Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels, Linearmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
 ## Como rodar
 
@@ -35,6 +35,15 @@ genr lr = log(renda)
 plot consumo renda
 ```
 
+Para **Dados em painel**, abra um arquivo com colunas de unidade e tempo (ex.: `municipio` e `ano`) e execute:
+
+```text
+panelset municipio ano
+panel y c x z --fe --cluster_entity
+panel y x z --fd
+hausman
+```
+
 `help` ou F1 mostra todos os comandos.
 
 ## Comandos disponíveis
@@ -44,6 +53,9 @@ plot consumo renda
 | `ls y c x1 x2` | Regressão por MQO (`c` = constante) |
 | `ls y c x1 x2 --white` | MQO com erros padrão robustos de White (HC1) |
 | `ls y c x1 x2 --nw` | MQO com erros padrão Newey-West (HAC) |
+| `panelset id tempo` | Define e valida a estrutura do painel (balanceado/desbalanceado, duplicatas) |
+| `panel y [c] x1 x2 [--met] [--se]` | Estima painel (`--pooled`, `--fe`, `--fe_time`, `--fe_both`, `--re`, `--fd`) e erros (`--unadjusted`, `--robust`, `--cluster_entity`, `--cluster_time`, `--cluster_both`) |
+| `hausman` | Teste de Hausman (Efeitos Fixos vs. Efeitos Aleatórios) sobre a última estimação de painel |
 | `genr z = expressão` | Cria uma nova série transformada |
 | `adf x [n\|c\|ct]` | Teste de raiz unitária de Dickey-Fuller Aumentado |
 | `coint y x1 [x2 ...] [c\|ct]` | Teste de cointegração de Engle-Granger |
@@ -63,9 +75,21 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 
 ## Seus dados e projetos
 
-- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, abas de resultados em texto, equações estruturadas e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
-- **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
+- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, abas de resultados em texto, equações estruturadas, especificações e resultados de painel e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
+- **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são preservadas para uso como identificador de unidade (`id`) em painel.
 - **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
+
+## Novidades da 0.6.1
+
+- Atualização do texto de ajuda (`help`) com os detalhes de erros padrão e restrição de constante no `--fd`.
+- Ajustes de documentação e versão para publicação da release `0.6.1`.
+
+## Novidades da 0.6.0
+
+- Suporte completo a **Dados em painel** via `linearmodels`: `PooledOLS`, `PanelOLS` (entidade, tempo e two-way), `RandomEffects` e `FirstDifferenceOLS` (com mensagem em português orientando a remoção da constante `c` em `--fd`).
+- Erros padrão robustos e clusterizados (`unadjusted`, `robust`, `cluster_entity`, `cluster_time`, `cluster_both`), `panelset` com verificação de balanceamento e duplicatas e **Teste de Hausman**.
+- Preservação de colunas de texto na importação de CSV/Excel para identificadores de painel (ex.: nomes de municípios) e persistência completa de `panel_spec` e `PanelResult` no arquivo `.ov`.
+- Aba de painel (`PanelWidget`) com **Saída**, **Teste de Hausman** e **Copiar Tabela** (Texto, TSV e LaTeX).
 
 ## Novidades da 0.5.0
 
@@ -85,7 +109,6 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 ## O que ainda não tem
 
 - Abrir arquivos `.wf1` do EViews
-- Dados em painel
 
 ## Testes
 

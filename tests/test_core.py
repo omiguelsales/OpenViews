@@ -336,6 +336,9 @@ def test_gaps_and_contiguous(df):
 def test_commands(df):
     for line in ["help", "stats y x", "corr y x z", "adf y", "adf y ct"]:
         assert engine.run(df, line)[2]
+    help_text = engine.run(df, "help")[2]
+    for token in ("panelset", "panel", "hausman", "--cluster_entity", "--fd"):
+        assert token in help_text
     assert "w" in engine.run(df, "genr w = x^2")[2].columns
     with pytest.raises(ValueError):
         engine.run(df, "ls y c x x")

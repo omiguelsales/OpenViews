@@ -12,6 +12,7 @@ from statsmodels.tsa.stattools import acf, adfuller, coint, grangercausalitytest
 
 from .equation import EquationResult
 from .expr import evaluate, split_terms
+from .panel import compute_hausman, describe_panel, fit_panel
 
 _VALID_NAME = re.compile(r"^[A-Za-z_]\w*$")
 _RESERVED_NAMES = {"c", "log", "exp", "sqrt", "abs", "d", "dlog"}
@@ -36,6 +37,14 @@ HELP_TEXT = """Comandos disponíveis:
   cusumsq                       Teste CUSUMSQ (bandas de 5%)
   forecast [static|dynamic]     Avaliação de previsão da última equação
   wald var = valor              Teste de Wald linear na última equação
+  panelset id tempo             Define a estrutura de painel (unidade e tempo)
+  panel y [c] x1 x2 [--met] [--se]
+                                Estima painel:
+                                  métodos: --pooled, --fe, --fe_time, --fe_both, --re, --fd
+                                  erros:   --unadjusted, --robust, --cluster_entity,
+                                           --cluster_time, --cluster_both
+                                  (obs.: --fd não aceita constante 'c')
+  hausman                       Executa o Teste de Hausman no último modelo de painel
   adf y [n|c|ct] [bic|aic]      Teste ADF (padrão: c, critério Schwarz/bic)
   coint y x1 x2 ... [c|ct]      Teste de cointegração de Engle-Granger
   arima y p d q [h]             Estima ARIMA(p,d,q) e gera previsão h passos (IC 95%)
@@ -241,6 +250,75 @@ def _require_eq(last_eq):
     if last_eq is None:
         raise ValueError("Nenhuma equação estimada. Rode um comando 'ls' primeiro.")
     return last_eq
+
+
+def _panelset(df, args):
+    if len(args) != 2:
+        raise ValueError("Uso: panelset id_coluna tempo_coluna")
+    info = describe_panel(df, args[0], args[1])
+    return "panel_spec", f"Painel {args[0]}/{args[1]}", info
+
+
+def _panel_cmd(df, args, panel_spec=None):
+    if not panel_spec:
+        raise ValueError("Estrutura de painel não definida. Use 'panelset id tempo' primeiro.")
+
+    method = "fe"
+    cov_type = "unadjusted"
+    clean_args = []
+    method_flags = {
+        "--pooled": "pooled",
+        "--fe": "fe",
+        "--fe_time": "fe_time",
+        "--fe_both": "fe_both",
+        "--twoway": "fe_both",
+        "--re": "re",
+        "--fd": "fd",
+    }
+    cov_flags = {
+        "--unadjusted": "unadjusted",
+        "--robust": "robust",
+        "--white": "robust",
+        "--cluster": "cluster_entity",
+        "--cluster_entity": "cluster_entity",
+        "--cluster_time": "cluster_time",
+        "--cluster_both": "cluster_both",
+    }
+    for tok in args:
+        low = tok.lower()
+        if low in method_flags:
+            method = method_flags[low]
+        elif low in cov_flags:
+            cov_type = cov_flags[low]
+        else:
+            clean_args.append(tok)
+
+    if len(clean_args) < 2:
+        raise ValueError(
+            "Uso: panel y [c] x1 x2 ... [--pooled|--fe|--fe_time|--fe_both|--re|--fd] "
+            "[--unadjusted|--robust|--cluster_entity|--cluster_time|--cluster_both]"
+        )
+
+    dep = clean_args[0]
+    regs = clean_args[1:]
+    res = fit_panel(
+        df,
+        panel_spec["id_col"],
+        panel_spec["time_col"],
+        dep,
+        regs,
+        method=method,
+        cov_type=cov_type,
+    )
+    return "panel", res.title(), res
+
+
+def _hausman_cmd(df, last_panel=None):
+    if last_panel is None:
+        raise ValueError("Nenhum modelo de painel estimado. Rode um comando 'panel' primeiro.")
+    regs = list(last_panel.reg_names)
+    res = compute_hausman(df, last_panel.id_col, last_panel.time_col, last_panel.dep_name, regs)
+    return "text", "Hausman", res["text"]
 
 
 def _adf(df, args):
@@ -603,7 +681,7 @@ def _granger(df, args):
     return "text", f"Granger {x_name}->{y_name}", "\n".join(lines)
 
 
-def run(df, line, last_eq=None):
+def run(df, line, last_eq=None, panel_spec=None, last_panel=None):
     line = line.strip()
     if not line:
         raise ValueError("Digite um comando.")
@@ -661,6 +739,12 @@ def run(df, line, last_eq=None):
         return _genr(df, line[len(parts[0]):].strip())
     if cmd == "ls":
         return _ols(df, args)
+    if cmd == "panelset":
+        return _panelset(df, args)
+    if cmd == "panel":
+        return _panel_cmd(df, args, panel_spec=panel_spec)
+    if cmd == "hausman":
+        return _hausman_cmd(df, last_panel=last_panel)
     if cmd == "adf":
         return _adf(df, args)
     if cmd == "coint":
