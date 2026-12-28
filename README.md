@@ -1,6 +1,6 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.4.0**.
+Programa de econometria de código aberto (GPL-3). Versão **0.5.0**.
 
 Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
@@ -63,9 +63,16 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 
 ## Seus dados e projetos
 
-- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, abas de resultados em texto e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
+- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, abas de resultados em texto, equações estruturadas e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
 - **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
 - **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
+
+## Novidades da 0.5.0
+
+- Objeto estruturado de equação (`EquationResult`) com saída formatada no padrão EViews (coeficientes, erros padrão, estatística t, p-valor, estrelas de significância, R², R² ajustado, SQR, estatística F, Durbin-Watson e critérios AIC, Schwarz e Hannan-Quinn divididos pelo número de observações).
+- Menu **Diagnósticos** integrado na aba da equação: Breusch-Godfrey (LM), Breusch-Pagan, White (com termos cruzados), ARCH-LM, Jarque-Bera (com histograma), VIF, RESET de Ramsey, Chow (quebra estrutural), CUSUM e CUSUMSQ sobre resíduos recursivos com bandas de 5%.
+- Avaliação de **Previsão** (RMSE, MAE, MAPE e Theil), gráfico **Real / Ajustado / Resíduo**, botão **Copiar Tabela** e **Teste de Wald** para restrições lineares simples (ex.: `x = 0` ou `x = 1, z = 0`).
+- Serialização completa das equações no arquivo `.ov` (retrocompatível com projetos da 0.4.0).
 
 ## Novidades da 0.4.0
 
