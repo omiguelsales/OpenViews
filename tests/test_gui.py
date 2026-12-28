@@ -7,7 +7,8 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from openviews.app import MainWindow
 
@@ -37,6 +38,7 @@ def test_gui_smoke():
     assert window.execute("genr r2 = renda^2") is True
     assert erros == []
     assert "r2" in window.df.columns
+    assert window.windowTitle().endswith("*")
 
     comandos = [
         "help",
@@ -69,3 +71,77 @@ def test_gui_smoke():
     # Caso negativo de segurança
     assert window.execute("genr z = ().__class__") is False
     assert len(erros) == 1
+
+
+def test_gui_project_save_open_and_close_prompt(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    window = MainWindow()
+    erros = []
+    window.error = erros.append
+
+    idx = pd.date_range("2023-01-01", periods=10, freq="MS", name="data")
+    df = pd.DataFrame({"consumo": np.arange(10, dtype=float)}, index=idx)
+    window.set_data(df)
+    window.command.remember("genr dob = consumo * 2")
+    assert window.execute("genr dob = consumo * 2") is True
+    assert window.execute("stats consumo") is True
+    assert window.dirty is True
+    assert window.windowTitle().endswith("*")
+
+    ov_path = tmp_path / "meu_projeto.ov"
+    window.save_project_to(ov_path)
+    assert window.dirty is False
+    assert not window.windowTitle().endswith("*")
+
+    window2 = MainWindow()
+    window2.error = erros.append
+    window2.load_project_from(ov_path)
+    assert erros == []
+    assert list(window2.df.columns) == ["consumo", "dob"]
+    assert window2.command.history == ["genr dob = consumo * 2"]
+    assert window2.tabs.count() == 2
+    assert window2.dirty is False
+    assert not window2.windowTitle().endswith("*")
+
+    # Fecha sem mudanças: aceita sem perguntar
+    ev_clean = QCloseEvent()
+    window2.closeEvent(ev_clean)
+    assert ev_clean.isAccepted()
+
+    # Com mudanças não salvas: cancelar impede o fechamento
+    window2.mark_dirty(True)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Cancel)
+    ev_cancel = QCloseEvent()
+    window2.closeEvent(ev_cancel)
+    assert not ev_cancel.isAccepted()
+
+
+def test_gui_open_file_dispatches_ov(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    window = MainWindow()
+
+    erros = []
+    window.error = erros.append
+
+    idx = pd.date_range("2024-01-01", periods=6, freq="MS", name="data")
+    df = pd.DataFrame({"ipca": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]}, index=idx)
+    window.set_data(df)
+    ov_path = tmp_path / "teste_abrir.ov"
+    window.save_project_to(ov_path)
+
+    window2 = MainWindow()
+    window2.error = erros.append
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: (str(ov_path), "Projeto OpenViews (*.ov)"),
+    )
+    window2.open_file()
+    assert erros == []
+    assert list(window2.df.columns) == ["ipca"]
+    assert window2.project_path == str(ov_path)
+    assert window2.dirty is False

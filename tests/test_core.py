@@ -1,9 +1,11 @@
+import zipfile
+
 import numpy as np
 import pandas as pd
 import pytest
 from statsmodels.tsa.stattools import adfuller
 
-from openviews import data, engine
+from openviews import data, engine, project
 from openviews.expr import evaluate
 
 
@@ -234,3 +236,50 @@ def test_us_csv(tmp_path):
 def test_sgs_parser():
     df = data.parse_sgs([{"data": "01/01/2024", "valor": "0.42"}], "sgs433")
     assert df.iloc[0, 0] == 0.42
+
+
+def test_project_roundtrip_dates_missing_and_accents(tmp_path):
+    idx = pd.date_range("2024-01-01", periods=5, freq="MS", name="data")
+    df = pd.DataFrame(
+        {
+            "consumo": [10.5, np.nan, 12.0, 13.25, 14.0],
+            "produção": [100.0, 102.5, 103.0, np.nan, 108.0],
+        },
+        index=idx,
+    )
+    # Adiciona uma série derivada como genr faria
+    df = engine.run(df, "genr d_consumo = d(consumo)")[2]
+    results = [
+        {"title": "Estatísticas — descrição", "text": "Média de produção: 103,375\nAção concluída."},
+    ]
+    history = [
+        "genr d_consumo = d(consumo)",
+        "stats produção",
+    ]
+    ov_path = tmp_path / "sessão_econômica.ov"
+    project.save_project(ov_path, df, results, history)
+
+    loaded_df, loaded_results, loaded_history, meta = project.load_project(ov_path)
+    assert meta["format"] == "openviews-project"
+    assert isinstance(loaded_df.index, pd.DatetimeIndex)
+    assert loaded_df.index.name == "data"
+    pd.testing.assert_frame_equal(loaded_df, df, check_freq=False)
+    assert loaded_results == results
+    assert loaded_history == history
+
+    # Garante que é zip puro com meta.json e data.csv (sem pickle)
+    with zipfile.ZipFile(ov_path, "r") as zf:
+        assert set(zf.namelist()) == {"meta.json", "data.csv"}
+
+
+def test_project_invalid_file_raises(tmp_path):
+    bad = tmp_path / "corrompido.ov"
+    bad.write_text("nao eh um zip", encoding="utf-8")
+    with pytest.raises(ValueError, match="inválido ou corrompido"):
+        project.load_project(bad)
+
+    incomplete = tmp_path / "incompleto.ov"
+    with zipfile.ZipFile(incomplete, "w") as zf:
+        zf.writestr("meta.json", "{}")
+    with pytest.raises(ValueError, match="incompleto"):
+        project.load_project(incomplete)

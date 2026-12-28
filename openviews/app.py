@@ -1,4 +1,5 @@
 """Interface gráfica."""
+from pathlib import Path
 import sys
 
 import pandas as pd
@@ -12,9 +13,26 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialog
                                QPushButton, QSplitter, QTableView, QTabWidget, QToolBar,
                                QVBoxLayout, QWidget)
 
-from . import APP_NAME, __version__, data, engine
+from . import APP_NAME, __version__, data, engine, project
 
 STYLE = """
+QMenuBar {
+    background-color: transparent;
+    padding: 4px 8px 0px 8px;
+    spacing: 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+QMenuBar::item {
+    background: transparent;
+    padding: 4px 10px;
+    border-radius: 4px;
+}
+QMenuBar::item:selected {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+QMenuBar::item:pressed {
+    background-color: rgba(255, 255, 255, 0.18);
+}
 QToolBar {
     spacing: 6px;
     padding: 8px 10px 4px 10px;
@@ -174,7 +192,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.df = None
-        self.setWindowTitle(APP_NAME)
+        self.project_path = None
+        self.dirty = False
         self.resize(1120, 740)
 
         self.series_label = QLabel("Séries (0)")
@@ -218,7 +237,19 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.build_menus()
         self.build_toolbar()
+        self.update_title()
         self.statusBar().showMessage("Abra um arquivo (Ctrl+O) ou carregue os dados de exemplo.")
+
+    def update_title(self):
+        name = Path(self.project_path).name if self.project_path else None
+        title = f"{APP_NAME} — {name}" if name else APP_NAME
+        if self.dirty:
+            title += " *"
+        self.setWindowTitle(title)
+
+    def mark_dirty(self, dirty=True):
+        self.dirty = dirty
+        self.update_title()
 
     def _add_closable_tab(self, widget, title):
         index = self.tabs.addTab(widget, title)
@@ -248,6 +279,7 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         self.addToolBar(tb)
         self.action(tb, "Abrir", self.open_file)
+        self.action(tb, "Salvar", self.save_project_dialog)
         self.action(tb, "BCB", self.import_sgs)
         tb.addSeparator()
         self.action(tb, "MQO", self.ols_dialog)
@@ -258,12 +290,17 @@ class MainWindow(QMainWindow):
         self.action(tb, "Gráfico", lambda: self.on_selected("plot"))
 
     def build_menus(self):
+        self.menuBar().setNativeMenuBar(True)
         file = self.menuBar().addMenu("Arquivo")
-        self.action(file, "Abrir CSV ou Excel...", self.open_file, "Ctrl+O")
+        self.action(file, "Abrir projeto (.ov)...", self.open_project_dialog)
+        self.action(file, "Salvar projeto (.ov)", self.save_project_dialog, "Ctrl+S")
+        self.action(file, "Salvar projeto como...", lambda: self.save_project_dialog(save_as=True), "Ctrl+Shift+S")
+        file.addSeparator()
+        self.action(file, "Abrir dados ou projeto...", self.open_file, "Ctrl+O")
         self.action(file, "Carregar dados de exemplo", self.load_example)
         self.action(file, "Importar série do Banco Central...", self.import_sgs)
         file.addSeparator()
-        self.action(file, "Salvar dados em CSV...", self.save_data, "Ctrl+S")
+        self.action(file, "Salvar dados em CSV...", self.save_data)
         self.action(file, "Salvar resultado da aba...", self.save_result)
         self.action(file, "Sair", self.close)
 
@@ -313,13 +350,110 @@ class MainWindow(QMainWindow):
             self.tabs.removeTab(1)
         self.set_data(df)
 
+    def collect_results(self):
+        results = []
+        for i in range(1, self.tabs.count()):
+            widget = self.tabs.widget(i)
+            if isinstance(widget, QPlainTextEdit):
+                results.append({
+                    "title": self.tabs.tabText(i),
+                    "text": widget.toPlainText(),
+                })
+        return results
+
+    def save_project_to(self, path):
+        if self.df is None:
+            raise ValueError("Não há dados para salvar no projeto.")
+        project.save_project(path, self.df, self.collect_results(), self.command.history)
+        self.project_path = str(path)
+        self.mark_dirty(False)
+        self.statusBar().showMessage(f"Projeto salvo em {self.project_path}")
+
+    def load_project_from(self, path):
+        df, results, history, _ = project.load_project(path)
+        self.replace_data(df)
+        for item in results:
+            self._add_closable_tab(self._text_widget(item["text"]), item["title"])
+        self.command.history = list(history)
+        self.command.position = len(self.command.history)
+        self.project_path = str(path)
+        self.mark_dirty(False)
+        self.statusBar().showMessage(f"Projeto aberto: {self.project_path}")
+
+    def save_project_dialog(self, save_as=False):
+        if self.df is None:
+            self.error("Não há dados para salvar no projeto.")
+            return False
+        path = self.project_path if (self.project_path and not save_as) else None
+        if not path:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Salvar projeto OpenViews", "projeto.ov", "Projeto OpenViews (*.ov)"
+            )
+            if not path:
+                return False
+            if not path.lower().endswith(".ov"):
+                path += ".ov"
+        try:
+            self.save_project_to(path)
+            return True
+        except Exception as exc:
+            self.error(f"Não consegui salvar o projeto:\n{exc}")
+            return False
+
+    def open_project_dialog(self):
+        if self.dirty and not self.confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Abrir projeto OpenViews", "", "Projeto OpenViews (*.ov)"
+        )
+        if not path:
+            return
+        try:
+            self.load_project_from(path)
+        except Exception as exc:
+            self.error(f"Não consegui abrir o projeto:\n{exc}")
+
+    def confirm_discard(self):
+        reply = QMessageBox.question(
+            self,
+            APP_NAME,
+            "Há alterações não salvas. Deseja salvar o projeto antes de continuar?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if reply == QMessageBox.Save:
+            return self.save_project_dialog()
+        return reply == QMessageBox.Discard
+
+    def closeEvent(self, event):
+        if self.dirty and not self.confirm_discard():
+            event.ignore()
+            return
+        event.accept()
+
     def open_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Abrir dados", "", "Dados (*.csv *.txt *.xlsx *.xlsm)")
-        if path:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Abrir dados ou projeto",
+            "",
+            "OpenViews e Dados (*.ov *.csv *.txt *.xlsx *.xlsm);;Projeto OpenViews (*.ov);;Dados (*.csv *.txt *.xlsx *.xlsm)",
+        )
+        if not path:
+            return
+        if path.lower().endswith(".ov"):
+            if self.dirty and not self.confirm_discard():
+                return
             try:
-                self.replace_data(data.read_file(path))
+                self.load_project_from(path)
             except Exception as exc:
-                self.error(f"Não consegui abrir o arquivo:\n{exc}")
+                self.error(f"Não consegui abrir o projeto:\n{exc}")
+            return
+        try:
+            self.replace_data(data.read_file(path))
+            self.project_path = None
+            self.mark_dirty(True)
+        except Exception as exc:
+            self.error(f"Não consegui abrir o arquivo:\n{exc}")
 
     def load_example(self):
         import numpy as np
@@ -330,6 +464,8 @@ class MainWindow(QMainWindow):
         juros = 10 + np.cumsum(rng.normal(0, 0.25, n))
         consumo = 15 + 0.8 * renda - 0.6 * juros + rng.normal(0, 2, n)
         self.replace_data(pd.DataFrame({"consumo": consumo, "renda": renda, "juros": juros}, index=index))
+        self.project_path = None
+        self.mark_dirty(True)
         self.statusBar().showMessage("Dados FICTÍCIOS de exemplo. Tente: ls consumo c renda juros")
 
     def import_sgs(self):
@@ -353,6 +489,7 @@ class MainWindow(QMainWindow):
             name = new.columns[0]
             old = self.df.drop(columns=name, errors="ignore")
             self.set_data(old.join(new, how="outer").sort_index())
+        self.mark_dirty(True)
 
     def save_data(self):
         if self.df is None:
@@ -501,30 +638,35 @@ class MainWindow(QMainWindow):
             return False
         if kind == "data":
             self.set_data(content)
+            self.mark_dirty(True)
             return True
         if kind == "forecast":
             text, plot_data = content
             self._add_closable_tab(self._text_widget(text), title)
             chart_widget = self.forecast_chart(plot_data)
             self.tabs.setCurrentIndex(self._add_closable_tab(chart_widget, f"Gráfico {title}"))
+            self.mark_dirty(True)
             return True
         if kind == "correl":
             text, plot_data = content
             self._add_closable_tab(self._text_widget(text), title)
             chart_widget = self.correl_chart(plot_data)
             self.tabs.setCurrentIndex(self._add_closable_tab(chart_widget, f"Gráfico {title}"))
+            self.mark_dirty(True)
             return True
         if kind == "irf":
             text, plot_data = content
             self._add_closable_tab(self._text_widget(text), title)
             chart_widget = self.irf_chart(plot_data)
             self.tabs.setCurrentIndex(self._add_closable_tab(chart_widget, f"Gráfico {title}"))
+            self.mark_dirty(True)
             return True
         if kind == "text":
             widget = self._text_widget(content)
         else:
             widget = self.chart(kind, content)
         self.tabs.setCurrentIndex(self._add_closable_tab(widget, title))
+        self.mark_dirty(True)
         return True
 
     def irf_chart(self, plot_data):
@@ -622,6 +764,8 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     window = MainWindow()

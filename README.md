@@ -67,13 +67,12 @@ CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os no
 Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são ignoradas.
 Ao importar do Banco Central (SGS), as séries são juntadas automaticamente pela data.
 
-## Novidades da 0.3.1 e da 0.3.2
+## Novidades da 0.4.0
 
-- Expressões (`log()`, `exp()`, `sqrt()`, `abs()`, `d()`, `dlog()`, `^` e defasagens como `x(-1)`) aceitas em todos os comandos de séries.
-- Remoção total de `eval()` em `genr`: agora usa exclusivamente o avaliador seguro baseado em `ast` (`expr.evaluate`), com validação de nomes e bloqueio de nomes reservados.
-- ADF com critério de seleção de defasagens **Schwarz (`bic`)** por padrão (`adf y [n|c|ct] [bic|aic]`), no mesmo padrão do EViews.
-- Aviso automático de buracos na amostra no `ls` e validação de amostra contínua nos testes de séries temporais (`adf`, `arima`, `correl`, `coint`, `var`, `irf`, `fevd`, `granger`).
-- Testes automáticos no GitHub Actions (Linux, macOS e Windows) e teste de fumaça da interface gráfica (`tests/test_gui.py`).
+- Projetos `.ov` (estilo workfile do EViews): salva e reabre em um único arquivo a base de dados, séries criadas com `genr`, abas de resultados em texto e histórico de comandos.
+- Formato seguro baseado em ZIP com `data.csv` e `meta.json` (UTF-8), sem uso de `pickle`.
+- Escrita atômica ao salvar (grava em arquivo temporário no mesmo diretório e só então substitui o arquivo final).
+- Indicador de alterações não salvas (`*` no título da janela) e confirmação ao fechar ou abrir outro projeto com mudanças pendentes.
 
 ## Rodar os testes
 
