@@ -5,3 +5,4 @@ statsmodels>=0.14,<0.16
 matplotlib>=3.8
 openpyxl>=3.1
 certifi
+linearmodels>=6.0
