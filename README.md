@@ -79,6 +79,12 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 - **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são preservadas para uso como identificador de unidade (`id`) em painel.
 - **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
 
+## Novidades da versão 0.6.3
+- Correção de compatibilidade no Windows: `benchmark_openviews.py` agora usa `psutil` como alternativa quando `resource` não está disponível.
+- Proteção contra arquivos `.ov` excessivamente grandes ou bombas de zip em `project.load_project` (`MAX_CSV_BYTES`, `MAX_META_BYTES`, checagem de razão de compressão e leitura limitada por `LimitedReader`).
+- Remoção do código morto `openviews/models.py`.
+- Adição de `pytest.ini` filtrando apenas o `DeprecationWarning` conhecido do `statsmodels` sobre `numpy.require`.
+
 ## Novidades da 0.6.2
 
 - **Otimização de desempenho e memória:** modo compacto automático para `EquationResult` em bases com `>= 50.000` observações, omitindo vetores completos (`y`, ajustado, resíduo e matriz `X`) no `meta.json` e reduzindo drasticamente o tamanho do `.ov` e o tempo de leitura/escrita.

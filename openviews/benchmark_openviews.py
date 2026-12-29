@@ -7,12 +7,21 @@ import gc
 import json
 import os
 from pathlib import Path
-import resource
 import sys
 import tempfile
 import time
 import tracemalloc
 import zipfile
+
+try:
+    import resource
+except ImportError:
+    resource = None
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 import numpy as np
 import pandas as pd
@@ -33,11 +42,20 @@ except ImportError:
 
 
 def _peak_rss_mb() -> float:
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # No macOS ru_maxrss vem em bytes; no Linux, em KiB.
-    if sys.platform == "darwin":
+    if resource is not None:
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # No macOS ru_maxrss vem em bytes; no Linux, em KiB.
+        if sys.platform == "darwin":
+            return rss / (1024 * 1024)
+        return rss / 1024
+
+    if psutil is not None:
+        mem = psutil.Process().memory_info()
+        # No Windows, peak_wset registra o pico de memória física do processo.
+        rss = getattr(mem, "peak_wset", None) or mem.rss
         return rss / (1024 * 1024)
-    return rss / 1024
+
+    return 0.0
 
 
 def generate_csv(path: Path, n_rows: int, seed: int = 42) -> float:

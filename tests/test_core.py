@@ -502,3 +502,20 @@ def test_project_invalid_file_raises(tmp_path):
         zf.writestr("meta.json", "{}")
     with pytest.raises(ValueError, match="incompleto"):
         project.load_project(incomplete)
+
+def test_project_rejects_oversized_csv_in_zip(tmp_path):
+    ov_path = tmp_path / "bomba.ov"
+    meta = (
+        '{"format":"openviews-project","format_version":1,'
+        '"index_type":"range","index_name":null,"columns":["a"],'
+        '"string_columns":[],"results":[],"equations":[],"history":[]}'
+    )
+    # CSV altamente compressível (~100 KB descomprimido, muito menor comprimido)
+    huge_csv = "a\n" + ("0\n" * 50_000)
+
+    with zipfile.ZipFile(ov_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("meta.json", meta)
+        zf.writestr("data.csv", huge_csv)
+
+    with pytest.raises(ValueError, match="grande demais"):
+        project.load_project(ov_path, max_csv_bytes=10_000)
