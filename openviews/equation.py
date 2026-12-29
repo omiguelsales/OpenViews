@@ -18,6 +18,8 @@ from statsmodels.stats.diagnostic import (
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 from statsmodels.stats.stattools import durbin_watson, jarque_bera
 
+COMPACT_THRESHOLD = 50_000
+
 
 def _sig_stars(pvalue):
     if pvalue is None or not np.isfinite(pvalue):
@@ -79,23 +81,49 @@ class EquationResult:
     extra: dict = field(default_factory=dict)
 
     @classmethod
-    def from_statsmodels(cls, res, dep_name, reg_names, cov_type, has_gaps):
+    def from_statsmodels(cls, res, dep_name, reg_names, cov_type, has_gaps, compact_threshold=COMPACT_THRESHOLD):
         model = res.model
-        y = np.asarray(model.endog, dtype=float)
-        X = np.asarray(model.exog, dtype=float)
+        y = np.ascontiguousarray(model.endog, dtype=np.float64)
+        X = np.ascontiguousarray(model.exog, dtype=np.float64)
+        resid_arr = np.ascontiguousarray(res.resid, dtype=np.float64)
+        fitted_arr = np.ascontiguousarray(res.fittedvalues, dtype=np.float64)
         idx = model.data.row_labels
         is_dt = isinstance(idx, pd.DatetimeIndex)
         idx_name = getattr(idx, "name", None)
-        if is_dt:
-            idx_vals = [ts.strftime("%Y-%m-%dT%H:%M:%S") for ts in idx]
+        nobs = int(res.nobs)
+        is_compact = nobs >= int(compact_threshold)
+
+        if is_compact:
+            if is_dt:
+                idx_vals = [
+                    idx[0].strftime("%Y-%m-%dT%H:%M:%S"),
+                    idx[-1].strftime("%Y-%m-%dT%H:%M:%S"),
+                ]
+            else:
+                first_lbl = idx[0]
+                last_lbl = idx[-1]
+                idx_vals = [
+                    int(first_lbl) if isinstance(first_lbl, (int, np.integer)) else str(first_lbl),
+                    int(last_lbl) if isinstance(last_lbl, (int, np.integer)) else str(last_lbl),
+                ]
+            resid_payload = []
+            fitted_payload = []
+            y_payload = []
+            x_payload = []
         else:
-            idx_vals = [int(i) if isinstance(i, (int, np.integer)) else str(i) for i in idx]
+            if is_dt:
+                idx_vals = [ts.strftime("%Y-%m-%dT%H:%M:%S") for ts in idx]
+            else:
+                idx_vals = [int(i) if isinstance(i, (int, np.integer)) else str(i) for i in idx]
+            resid_payload = resid_arr.tolist()
+            fitted_payload = fitted_arr.tolist()
+            y_payload = y.tolist()
+            x_payload = X.tolist()
 
         param_names = [str(n) for n in res.params.index]
         has_const = "const" in param_names or "c" in [r.lower() for r in reg_names]
-        nobs = int(res.nobs)
         k = len(param_names)
-        ssr = float(np.sum(res.resid ** 2))
+        ssr = float(np.dot(resid_arr, resid_arr))
 
         # Critérios de informação no padrão EViews (divididos por nobs)
         aic = float((-2.0 * res.llf + 2.0 * k) / nobs) if nobs > 0 else float("nan")
@@ -106,12 +134,14 @@ class EquationResult:
             else float("nan")
         )
 
-        dw = float(durbin_watson(res.resid))
+        dw = float(durbin_watson(resid_arr))
         dep_mean = float(np.mean(y))
         dep_sd = float(np.std(y, ddof=1)) if nobs > 1 else 0.0
         fval = float(res.fvalue) if res.fvalue is not None else float("nan")
         fpval = float(res.f_pvalue) if res.f_pvalue is not None else float("nan")
         se_resid = float(np.sqrt(ssr / res.df_resid)) if res.df_resid > 0 else float("nan")
+
+        extra = {"compact": is_compact}
 
         return cls(
             dep_name=str(dep_name),
@@ -121,14 +151,14 @@ class EquationResult:
             bse=[float(v) for v in res.bse],
             tvalues=[float(v) for v in res.tvalues],
             pvalues=[float(v) for v in res.pvalues],
-            cov_matrix=[[float(c) for c in row] for row in np.asarray(res.cov_params())],
-            resid=[float(v) for v in res.resid],
-            fitted=[float(v) for v in res.fittedvalues],
-            y_actual=[float(v) for v in y],
+            cov_matrix=np.asarray(res.cov_params(), dtype=np.float64).tolist(),
+            resid=resid_payload,
+            fitted=fitted_payload,
+            y_actual=y_payload,
             index_values=idx_vals,
             index_is_datetime=is_dt,
             index_name=idx_name,
-            x_data=[[float(c) for c in row] for row in X],
+            x_data=x_payload,
             has_const=has_const,
             cov_type=str(cov_type),
             has_gaps=bool(has_gaps),
@@ -148,7 +178,15 @@ class EquationResult:
             bic=bic,
             hqic=hqic,
             dw=dw,
+            extra=extra,
         )
+
+    def _require_full_data(self):
+        if self.extra.get("compact") or not self.y_actual or not self.x_data:
+            raise ValueError(
+                "Esta equação foi salva em modo compacto para economizar memória em bases grandes. "
+                "Estime novamente com uma amostra menor para rodar este diagnóstico."
+            )
 
     def _index(self):
         if self.index_is_datetime:
@@ -156,8 +194,9 @@ class EquationResult:
         return pd.Index(self.index_values, name=self.index_name)
 
     def _fit_plain_ols(self):
-        y = np.asarray(self.y_actual, dtype=float)
-        X = np.asarray(self.x_data, dtype=float)
+        self._require_full_data()
+        y = np.ascontiguousarray(self.y_actual, dtype=np.float64)
+        X = np.ascontiguousarray(self.x_data, dtype=np.float64)
         return sm.OLS(y, X).fit()
 
     def title(self):
@@ -181,6 +220,9 @@ class EquationResult:
         lines = []
         if self.has_gaps:
             lines.append("Aviso: a amostra tem buracos; testes de autocorrelação exigem cautela.")
+            lines.append("")
+        if self.extra.get("compact"):
+            lines.append("Nota: vetores completos (y, ajustado, resíduo) omitidos em modo compacto.")
             lines.append("")
         lines.extend([
             f"Variável dependente: {self.dep_name}",
@@ -284,7 +326,7 @@ class EquationResult:
 
     def breusch_pagan(self):
         res = self._fit_plain_ols()
-        X = np.asarray(self.x_data, dtype=float)
+        X = np.ascontiguousarray(self.x_data, dtype=np.float64)
         lm, lm_p, fval, f_p = het_breuschpagan(res.resid, X)
         return {
             "lm_stat": float(lm),
@@ -302,7 +344,7 @@ class EquationResult:
 
     def white_test(self):
         res = self._fit_plain_ols()
-        X = np.asarray(self.x_data, dtype=float)
+        X = np.ascontiguousarray(self.x_data, dtype=np.float64)
         if X.shape[1] < 2:
             raise ValueError("O teste de White exige pelo menos um regressor além da constante.")
         lm, lm_p, fval, f_p = het_white(res.resid, X)
@@ -321,10 +363,11 @@ class EquationResult:
         }
 
     def arch_lm(self, lags=1):
+        self._require_full_data()
         lags = int(lags)
         if lags < 1 or lags >= self.nobs // 2:
             raise ValueError("Número de defasagens inválido para ARCH-LM.")
-        e = np.asarray(self.resid, dtype=float)
+        e = np.ascontiguousarray(self.resid, dtype=np.float64)
         lm, lm_p, fval, f_p = het_arch(e, nlags=lags)
         return {
             "lags": lags,
@@ -342,7 +385,8 @@ class EquationResult:
         }
 
     def jarque_bera(self):
-        e = np.asarray(self.resid, dtype=float)
+        self._require_full_data()
+        e = np.ascontiguousarray(self.resid, dtype=np.float64)
         jb_stat, jb_p, skew, kurt = jarque_bera(e)
         return {
             "jb_stat": float(jb_stat),
@@ -362,7 +406,8 @@ class EquationResult:
         }
 
     def vif(self):
-        X = np.asarray(self.x_data, dtype=float)
+        self._require_full_data()
+        X = np.ascontiguousarray(self.x_data, dtype=np.float64)
         rows = []
         for i, name in enumerate(self.param_names):
             if name.lower() in ("const", "c"):
@@ -402,6 +447,7 @@ class EquationResult:
         }
 
     def chow_test(self, break_idx=None):
+        self._require_full_data()
         n = self.nobs
         k = len(self.param_names)
         if break_idx is None:
@@ -411,8 +457,8 @@ class EquationResult:
             raise ValueError(
                 f"Ponto de quebra inválido ({break_idx}). Cada subamostra precisa ter mais de {k} observações."
             )
-        y = np.asarray(self.y_actual, dtype=float)
-        X = np.asarray(self.x_data, dtype=float)
+        y = np.ascontiguousarray(self.y_actual, dtype=np.float64)
+        X = np.ascontiguousarray(self.x_data, dtype=np.float64)
         res_full = sm.OLS(y, X).fit()
         res_1 = sm.OLS(y[:break_idx], X[:break_idx]).fit()
         res_2 = sm.OLS(y[break_idx:], X[break_idx:]).fit()
@@ -488,11 +534,12 @@ class EquationResult:
         }
 
     def forecast(self, mode="static"):
+        self._require_full_data()
         mode = mode.lower()
         if mode not in ("static", "dynamic"):
             raise ValueError("Modo de previsão inválido. Use 'static' ou 'dynamic'.")
-        y = np.asarray(self.y_actual, dtype=float)
-        yhat = np.asarray(self.fitted, dtype=float)
+        y = np.ascontiguousarray(self.y_actual, dtype=np.float64)
+        yhat = np.ascontiguousarray(self.fitted, dtype=np.float64)
         if mode == "dynamic":
             yhat = yhat.copy()
         err = y - yhat
@@ -527,8 +574,8 @@ class EquationResult:
         if not parts:
             raise ValueError("Informe ao menos uma restrição linear (ex.: x = 0).")
         k = len(self.param_names)
-        R = np.zeros((len(parts), k), dtype=float)
-        q = np.zeros(len(parts), dtype=float)
+        R = np.zeros((len(parts), k), dtype=np.float64)
+        q = np.zeros(len(parts), dtype=np.float64)
         name_map = {n.lower(): i for i, n in enumerate(self.param_names)}
         for row_i, expr in enumerate(parts):
             m = re.match(r"^([A-Za-z_]\w*)\s*=\s*(-?\d+(?:\.\d+)?)$", expr)
@@ -544,8 +591,8 @@ class EquationResult:
             R[row_i, name_map[var_name]] = 1.0
             q[row_i] = float(m.group(2))
 
-        beta = np.asarray(self.params, dtype=float)
-        cov = np.asarray(self.cov_matrix, dtype=float)
+        beta = np.ascontiguousarray(self.params, dtype=np.float64)
+        cov = np.ascontiguousarray(self.cov_matrix, dtype=np.float64)
         diff = R @ beta - q
         middle = R @ cov @ R.T
         chi2 = float(diff.T @ np.linalg.inv(middle) @ diff)

@@ -1,5 +1,4 @@
 """Salvar e abrir projetos OpenViews (.ov) com segurança (ZIP com CSV e JSON)."""
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -10,18 +9,48 @@ import pandas as pd
 
 from . import __version__
 from .equation import EquationResult
+from .panel import PanelResult
 
 PROJECT_FORMAT_VERSION = 1
+AUTO_STORED_THRESHOLD = 250_000
 
 
-def save_project(path, df, results=None, history=None, equations=None):
-    """Salva sessão completa em arquivo .ov usando escrita atômica."""
+def _resolve_compression(compression, n_rows):
+    if compression is None:
+        return zipfile.ZIP_DEFLATED
+    if isinstance(compression, int):
+        if compression in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
+            return compression
+        raise ValueError(f"Compressão ZIP inválida: {compression}")
+    opt = str(compression).strip().upper()
+    if opt in ("DEFLATE", "ZIP_DEFLATED"):
+        return zipfile.ZIP_DEFLATED
+    if opt in ("STORED", "ZIP_STORED", "NONE"):
+        return zipfile.ZIP_STORED
+    if opt == "AUTO":
+        return zipfile.ZIP_STORED if n_rows >= AUTO_STORED_THRESHOLD else zipfile.ZIP_DEFLATED
+    raise ValueError(f"Opção de compressão desconhecida: '{compression}'. Use 'DEFLATE', 'STORED' ou 'AUTO'.")
+
+
+def save_project(
+    path,
+    df,
+    results=None,
+    history=None,
+    equations=None,
+    panel_spec=None,
+    panels=None,
+    compression="DEFLATE",
+    csv_chunksize=250_000,
+):
+    """Salva sessão completa em arquivo .ov usando arquivo temporário em disco e escrita atômica."""
     if df is None:
         raise ValueError("Não há dados para salvar no projeto.")
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    zip_compression = _resolve_compression(compression, len(df))
     is_datetime = isinstance(df.index, pd.DatetimeIndex)
     index_name = df.index.name
 
@@ -32,6 +61,17 @@ def save_project(path, df, results=None, history=None, equations=None):
         elif isinstance(eq, dict):
             eq_payload.append(eq)
 
+    panel_payload = []
+    for p in (panels or []):
+        if isinstance(p, PanelResult):
+            panel_payload.append(p.to_dict())
+        elif isinstance(p, dict):
+            panel_payload.append(p)
+
+    string_cols = [
+        str(c) for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])
+    ]
+
     meta = {
         "format": "openviews-project",
         "format_version": PROJECT_FORMAT_VERSION,
@@ -39,38 +79,52 @@ def save_project(path, df, results=None, history=None, equations=None):
         "index_type": "datetime" if is_datetime else "range",
         "index_name": index_name,
         "columns": [str(c) for c in df.columns],
+        "string_columns": string_cols,
+        "compression": "STORED" if zip_compression == zipfile.ZIP_STORED else "DEFLATE",
         "results": [
             {"title": str(item["title"]), "text": str(item["text"])}
             for item in (results or [])
         ],
         "equations": eq_payload,
+        "panel_spec": panel_spec if isinstance(panel_spec, dict) else None,
+        "panels": panel_payload,
         "history": [str(cmd) for cmd in (history or [])],
     }
 
-    csv_buffer = StringIO()
-    df.to_csv(
-        csv_buffer,
-        index=is_datetime,
-        index_label=index_name if is_datetime else None,
-        date_format="%Y-%m-%dT%H:%M:%S",
-        na_rep="",
-    )
-    csv_bytes = csv_buffer.getvalue().encode("utf-8")
-    meta_bytes = json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8")
+    meta_bytes = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    fd, tmp_name = tempfile.mkstemp(
+    fd_zip, tmp_zip = tempfile.mkstemp(
         prefix=".openviews_", suffix=".tmp", dir=str(target.parent)
     )
+    fd_csv, tmp_csv = tempfile.mkstemp(
+        prefix=".openviews_csv_", suffix=".tmp", dir=str(target.parent)
+    )
     try:
-        os.close(fd)
-        with zipfile.ZipFile(tmp_name, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        os.close(fd_zip)
+        os.close(fd_csv)
+
+        df.to_csv(
+            tmp_csv,
+            index=is_datetime,
+            index_label=index_name if is_datetime else None,
+            date_format="%Y-%m-%dT%H:%M:%S",
+            na_rep="",
+            encoding="utf-8",
+            chunksize=max(1, int(csv_chunksize)),
+        )
+
+        with zipfile.ZipFile(tmp_zip, mode="w", compression=zip_compression, allowZip64=True) as zf:
             zf.writestr("meta.json", meta_bytes)
-            zf.writestr("data.csv", csv_bytes)
-        os.replace(tmp_name, target)
+            zf.write(tmp_csv, arcname="data.csv")
+
+        os.replace(tmp_zip, target)
     except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        if os.path.exists(tmp_zip):
+            os.unlink(tmp_zip)
         raise
+    finally:
+        if os.path.exists(tmp_csv):
+            os.unlink(tmp_csv)
 
 
 def load_project(path):
@@ -100,19 +154,27 @@ def load_project(path):
         if meta.get("format_version") != PROJECT_FORMAT_VERSION:
             raise ValueError("Versão do arquivo .ov incompatível com esta versão do OpenViews.")
 
-        raw_csv = zf.read("data.csv").decode("utf-8")
         index_type = meta.get("index_type", "range")
-        if index_type == "datetime":
-            df = pd.read_csv(StringIO(raw_csv), index_col=0, parse_dates=True)
-            df.index = pd.to_datetime(df.index)
-            df.index.name = meta.get("index_name")
-        else:
-            df = pd.read_csv(StringIO(raw_csv))
-            df.index = pd.RangeIndex(start=0, stop=len(df))
-            df.index.name = meta.get("index_name")
+        with zf.open("data.csv", mode="r") as raw_stream:
+            if index_type == "datetime":
+                df = pd.read_csv(raw_stream, index_col=0, parse_dates=True, encoding="utf-8")
+                df.index = pd.to_datetime(df.index)
+                df.index.name = meta.get("index_name")
+            else:
+                df = pd.read_csv(raw_stream, encoding="utf-8")
+                df.index = pd.RangeIndex(start=0, stop=len(df))
+                df.index.name = meta.get("index_name")
+
+        string_cols = set(meta.get("string_columns", []))
+        panel_spec = meta.get("panel_spec")
+        if isinstance(panel_spec, dict) and panel_spec.get("id_col"):
+            id_col = panel_spec["id_col"]
+            if id_col in df.columns and not pd.api.types.is_numeric_dtype(df[id_col]):
+                string_cols.add(id_col)
 
         for col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            if col not in string_cols and not pd.api.types.is_numeric_dtype(df[col]):
+                df[col] = pd.to_numeric(df[col], errors="coerce")
 
         results = []
         for item in meta.get("results", []):

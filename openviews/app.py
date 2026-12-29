@@ -7,7 +7,7 @@ import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from scipy import stats as scipy_stats
-from PySide6.QtCore import QAbstractTableModel, Qt
+from PySide6.QtCore import QAbstractTableModel, QThread, Qt, Signal
 from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -164,6 +164,54 @@ QStatusBar {
     border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 """
+
+
+class ProjectSaveWorker(QThread):
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, path, df, results, history, equations, panel_spec, panels, compression="AUTO", parent=None):
+        super().__init__(parent)
+        self.path = str(path)
+        self.df = df
+        self.results = results
+        self.history = history
+        self.equations = equations
+        self.panel_spec = panel_spec
+        self.panels = panels
+        self.compression = compression
+
+    def run(self):
+        try:
+            project.save_project(
+                self.path,
+                self.df,
+                self.results,
+                self.history,
+                equations=self.equations,
+                panel_spec=self.panel_spec,
+                panels=self.panels,
+                compression=self.compression,
+            )
+            self.succeeded.emit(self.path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ProjectLoadWorker(QThread):
+    succeeded = Signal(str, object, object, object, object)
+    failed = Signal(str)
+
+    def __init__(self, path, parent=None):
+        super().__init__(parent)
+        self.path = str(path)
+
+    def run(self):
+        try:
+            df, results, history, meta = project.load_project(self.path)
+            self.succeeded.emit(self.path, df, results, history, meta)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class FrameModel(QAbstractTableModel):
@@ -327,6 +375,11 @@ class EquationWidget(QWidget):
 
     def show_actual_fitted(self):
         eq = self.eq
+        if eq.extra.get("compact") or not eq.y_actual:
+            self.show_text_diag(
+                "Gráfico Real/Ajustado/Resíduo indisponível no modo compacto para bases grandes."
+            )
+            return
         idx = eq._index()
         y = np.asarray(eq.y_actual, dtype=float)
         fit = np.asarray(eq.fitted, dtype=float)
@@ -503,6 +556,7 @@ class MainWindow(QMainWindow):
         self.last_eq = None
         self.panel_spec = None
         self.last_panel = None
+        self._io_worker = None
         self.resize(1160, 760)
 
         self.series_label = QLabel("Séries (0)")
@@ -711,23 +765,7 @@ class MainWindow(QMainWindow):
                 panels.append(widget.res)
         return panels
 
-    def save_project_to(self, path):
-        if self.df is None:
-            raise ValueError("Não há dados para salvar no projeto.")
-        project.save_project(
-            path,
-            self.df,
-            self.collect_results(),
-            self.command.history,
-            equations=self.collect_equations(),
-            panel_spec=self.panel_spec,
-            panels=self.collect_panels(),
-        )
-        self.project_path = str(path)
-        self.mark_dirty(False)
-
-    def load_project_from(self, path):
-        df, results, history, meta = project.load_project(path)
+    def _apply_loaded_project(self, path, df, results, history, meta):
         self.replace_data(df)
         self.panel_spec = meta.get("panel_spec")
         for item in results:
@@ -745,6 +783,83 @@ class MainWindow(QMainWindow):
         self.project_path = str(path)
         self.mark_dirty(False)
 
+    def save_project_to(self, path):
+        if self.df is None:
+            raise ValueError("Não há dados para salvar no projeto.")
+        project.save_project(
+            path,
+            self.df,
+            self.collect_results(),
+            self.command.history,
+            equations=self.collect_equations(),
+            panel_spec=self.panel_spec,
+            panels=self.collect_panels(),
+            compression="AUTO",
+        )
+        self.project_path = str(path)
+        self.mark_dirty(False)
+
+    def load_project_from(self, path):
+        df, results, history, meta = project.load_project(path)
+        self._apply_loaded_project(path, df, results, history, meta)
+
+    def save_project_async(self, path):
+        if self.df is None:
+            self.error("Não há dados para salvar no projeto.")
+            return False
+        if self._io_worker is not None and self._io_worker.isRunning():
+            self.update_status("Aguarde a operação de arquivo atual terminar...")
+            return False
+        self.update_status(f"Salvando projeto em {Path(path).name}...")
+        worker = ProjectSaveWorker(
+            path,
+            self.df,
+            self.collect_results(),
+            list(self.command.history),
+            self.collect_equations(),
+            self.panel_spec,
+            self.collect_panels(),
+            compression="AUTO",
+            parent=self,
+        )
+        self._io_worker = worker
+        worker.succeeded.connect(self._on_save_succeeded)
+        worker.failed.connect(self._on_save_failed)
+        worker.finished.connect(self._clear_io_worker)
+        worker.start()
+        return True
+
+    def load_project_async(self, path):
+        if self._io_worker is not None and self._io_worker.isRunning():
+            self.update_status("Aguarde a operação de arquivo atual terminar...")
+            return False
+        self.update_status(f"Abrindo projeto {Path(path).name}...")
+        worker = ProjectLoadWorker(path, parent=self)
+        self._io_worker = worker
+        worker.succeeded.connect(self._on_load_succeeded)
+        worker.failed.connect(self._on_load_failed)
+        worker.finished.connect(self._clear_io_worker)
+        worker.start()
+        return True
+
+    def _on_save_succeeded(self, path):
+        self.project_path = str(path)
+        self.mark_dirty(False)
+
+    def _on_save_failed(self, message):
+        self.update_status()
+        self.error(f"Não consegui salvar o projeto:\n{message}")
+
+    def _on_load_succeeded(self, path, df, results, history, meta):
+        self._apply_loaded_project(path, df, results, history, meta)
+
+    def _on_load_failed(self, message):
+        self.update_status()
+        self.error(f"Não consegui abrir o projeto:\n{message}")
+
+    def _clear_io_worker(self):
+        self._io_worker = None
+
     def save_project_dialog(self, save_as=False):
         if self.df is None:
             self.error("Não há dados para salvar no projeto.")
@@ -758,12 +873,7 @@ class MainWindow(QMainWindow):
                 return False
             if not path.lower().endswith(".ov"):
                 path += ".ov"
-        try:
-            self.save_project_to(path)
-            return True
-        except Exception as exc:
-            self.error(f"Não consegui salvar o projeto:\n{exc}")
-            return False
+        return self.save_project_async(path)
 
     def open_project_dialog(self):
         if self.dirty and not self.confirm_discard():
@@ -773,10 +883,7 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            self.load_project_from(path)
-        except Exception as exc:
-            self.error(f"Não consegui abrir o projeto:\n{exc}")
+        self.load_project_async(path)
 
     def confirm_discard(self):
         reply = QMessageBox.question(
@@ -808,10 +915,7 @@ class MainWindow(QMainWindow):
         if path.lower().endswith(".ov"):
             if self.dirty and not self.confirm_discard():
                 return
-            try:
-                self.load_project_from(path)
-            except Exception as exc:
-                self.error(f"Não consegui abrir o projeto:\n{exc}")
+            self.load_project_async(path)
             return
         try:
             self.replace_data(data.read_file(path))
@@ -1021,7 +1125,7 @@ class MainWindow(QMainWindow):
         return _make_mono_text(content)
 
     def _store_eq_series(self, eq: EquationResult):
-        if self.df is None:
+        if self.df is None or eq.extra.get("compact") or not eq.resid:
             return
         updated = self.df.copy()
         idx = eq._index()

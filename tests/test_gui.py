@@ -10,7 +10,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from openviews.app import EquationWidget, MainWindow
+from openviews.app import EquationWidget, MainWindow, PanelWidget
 
 
 def test_gui_smoke():
@@ -82,6 +82,45 @@ def test_gui_smoke():
     # Caso negativo de segurança
     assert window.execute("genr z = ().__class__") is False
     assert len(erros) == 1
+
+
+def test_gui_panel_workflow(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    window = MainWindow()
+    erros = []
+    window.error = erros.append
+
+    rng = np.random.default_rng(11)
+    rows = []
+    for i, ent in enumerate(["A", "B", "C", "D"]):
+        for t in [2019, 2020, 2021, 2022, 2023]:
+            x = rng.normal(5, 1)
+            z = rng.normal(2, 0.5)
+            y = 1.0 + i + 0.8 * x - 0.3 * z + rng.normal(0, 0.4)
+            rows.append({"municipio": ent, "ano": t, "y": y, "x": x, "z": z})
+    window.set_data(pd.DataFrame(rows))
+
+    assert window.execute("panelset municipio ano") is True
+    assert window.execute("panel y c x z --fe --cluster_entity") is True
+    assert window.execute("hausman") is True
+    assert erros == []
+    assert any(isinstance(window.tabs.widget(i), PanelWidget) for i in range(window.tabs.count()))
+
+    # Persistência do painel no .ov
+    ov_path = tmp_path / "painel_gui.ov"
+    window.save_project_to(ov_path)
+    assert window.dirty is False
+
+    window2 = MainWindow()
+    window2.error = erros.append
+    window2.load_project_from(ov_path)
+    assert erros == []
+    assert window2.panel_spec is not None
+    assert window2.panel_spec["id_col"] == "municipio"
+    assert window2.df["municipio"].iloc[0] == "A"
+    assert any(isinstance(window2.tabs.widget(i), PanelWidget) for i in range(window2.tabs.count()))
 
 
 def test_gui_project_save_open_and_close_prompt(tmp_path, monkeypatch):
@@ -157,7 +196,11 @@ def test_gui_open_file_dispatches_ov(tmp_path, monkeypatch):
         lambda *args, **kwargs: (str(ov_path), "Projeto OpenViews (*.ov)"),
     )
     window2.open_file()
+    if window2._io_worker is not None:
+        window2._io_worker.wait(5000)
+        app.processEvents()
     assert erros == []
+    assert window2.df is not None
     assert list(window2.df.columns) == ["ipca"]
     assert window2.project_path == str(ov_path)
     assert window2.dirty is False

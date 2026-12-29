@@ -7,7 +7,7 @@ import pytest
 import statsmodels.api as sm
 from statsmodels.tsa.stattools import adfuller
 
-from openviews import data, engine, project
+from openviews import benchmark_openviews, data, engine, project
 from openviews.equation import EquationResult
 from openviews.expr import evaluate
 from openviews.panel import PanelResult
@@ -151,6 +151,22 @@ def test_equation_diagnostics_forecast_and_wald(df):
     np.testing.assert_allclose(fc["mae"], np.mean(np.abs(err)))
 
 
+def test_equation_compact_mode(df):
+    res, dep, regs, cov_type, gaps = engine.fit_ols(df, ["y", "c", "x", "z"])
+    eq_full = EquationResult.from_statsmodels(res, dep, regs, cov_type, gaps, compact_threshold=10_000)
+    eq_compact = EquationResult.from_statsmodels(res, dep, regs, cov_type, gaps, compact_threshold=10)
+
+    assert eq_compact.extra.get("compact") is True
+    assert eq_compact.y_actual == []
+    assert eq_compact.fitted == []
+    assert eq_compact.resid == []
+    np.testing.assert_allclose(eq_compact.params, eq_full.params)
+    np.testing.assert_allclose(eq_compact.bse, eq_full.bse)
+    np.testing.assert_allclose(eq_compact.r2, eq_full.r2)
+    with pytest.raises(ValueError, match="modo compacto"):
+        eq_compact.breusch_godfrey(2)
+
+
 def test_panel_structure_and_duplicates(panel_df):
     kind, _, spec = engine.run(panel_df, "panelset municipio ano")
     assert kind == "panel_spec"
@@ -242,6 +258,72 @@ def test_project_roundtrip_panel_spec_and_results(panel_df, tmp_path):
     np.testing.assert_allclose(p_loaded.params, res_fe.params)
     np.testing.assert_allclose(p_loaded.bse, res_fe.bse)
     assert loaded_history == ["panelset municipio ano", "panel y c x z --fe --cluster_entity"]
+
+
+def test_project_roundtrip_deflate_and_stored(tmp_path):
+    idx = pd.date_range("2024-01-01", periods=12, freq="MS", name="data")
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame(
+        {
+            "consumo": np.arange(12, dtype=float) * 2 + rng.normal(0, 0.5, 12),
+            "produção": np.linspace(100.0, 120.0, 12),
+        },
+        index=idx,
+    )
+    df = engine.run(df, "genr d_consumo = d(consumo)")[2]
+    eq = engine.run(df, "ls consumo c produção")[2]
+    results = [
+        {"title": "Estatísticas — descrição", "text": "Ação concluída."},
+    ]
+    history = [
+        "genr d_consumo = d(consumo)",
+        "ls consumo c produção",
+    ]
+
+    for comp, expected_zip in [("DEFLATE", zipfile.ZIP_DEFLATED), ("STORED", zipfile.ZIP_STORED)]:
+        ov_path = tmp_path / f"sessão_{comp.lower()}.ov"
+        project.save_project(ov_path, df, results, history, equations=[eq], compression=comp)
+
+        loaded_df, loaded_results, loaded_history, meta = project.load_project(ov_path)
+        assert meta["format"] == "openviews-project"
+        assert meta["compression"] == comp
+        assert isinstance(loaded_df.index, pd.DatetimeIndex)
+        assert loaded_df.index.name == "data"
+        pd.testing.assert_frame_equal(loaded_df, df, check_freq=False)
+        assert loaded_results == results
+        assert loaded_history == history
+        assert len(meta["equations"]) == 1
+        eq2 = EquationResult.from_dict(meta["equations"][0])
+        np.testing.assert_allclose(eq2.params, eq.params)
+        np.testing.assert_allclose(eq2.resid, eq.resid)
+
+        with zipfile.ZipFile(ov_path, "r") as zf:
+            assert set(zf.namelist()) == {"meta.json", "data.csv"}
+            info = zf.getinfo("data.csv")
+            assert info.compress_type == expected_zip
+
+    with pytest.raises(ValueError, match="compressão desconhecida"):
+        project.save_project(tmp_path / "invalido.ov", df, compression="LZMA")
+
+
+def test_benchmark_regression_light(tmp_path):
+    records = benchmark_openviews.run_benchmark(
+        sizes=[200],
+        work_dir=tmp_path / "bench",
+        max_ov_rows=1_000,
+        keep_files=False,
+        compression="STORED",
+    )
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["rows"] == 200
+    assert rec["status"] == "ok"
+    assert rec["nobs"] == 200
+    assert rec["csv_read_seconds"] >= 0
+    assert rec["engine_run_seconds"] >= 0
+    assert rec["ov_write_seconds"] is not None
+    assert rec["ov_read_seconds"] is not None
+    assert rec["tracemalloc_peak_mb"] >= 0
 
 
 def test_lags_and_functions(df):
@@ -407,44 +489,6 @@ def test_csv_preserves_text_id_for_panel(tmp_path):
 def test_sgs_parser():
     df = data.parse_sgs([{"data": "01/01/2024", "valor": "0.42"}], "sgs433")
     assert df.iloc[0, 0] == 0.42
-
-
-def test_project_roundtrip_dates_missing_accents_and_equations(tmp_path):
-    idx = pd.date_range("2024-01-01", periods=12, freq="MS", name="data")
-    rng = np.random.default_rng(5)
-    df = pd.DataFrame(
-        {
-            "consumo": np.arange(12, dtype=float) * 2 + rng.normal(0, 0.5, 12),
-            "produção": np.linspace(100.0, 120.0, 12),
-        },
-        index=idx,
-    )
-    df = engine.run(df, "genr d_consumo = d(consumo)")[2]
-    eq = engine.run(df, "ls consumo c produção")[2]
-    results = [
-        {"title": "Estatísticas — descrição", "text": "Ação concluída."},
-    ]
-    history = [
-        "genr d_consumo = d(consumo)",
-        "ls consumo c produção",
-    ]
-    ov_path = tmp_path / "sessão_econômica.ov"
-    project.save_project(ov_path, df, results, history, equations=[eq])
-
-    loaded_df, loaded_results, loaded_history, meta = project.load_project(ov_path)
-    assert meta["format"] == "openviews-project"
-    assert isinstance(loaded_df.index, pd.DatetimeIndex)
-    assert loaded_df.index.name == "data"
-    pd.testing.assert_frame_equal(loaded_df, df, check_freq=False)
-    assert loaded_results == results
-    assert loaded_history == history
-    assert len(meta["equations"]) == 1
-    eq2 = EquationResult.from_dict(meta["equations"][0])
-    np.testing.assert_allclose(eq2.params, eq.params)
-    np.testing.assert_allclose(eq2.resid, eq.resid)
-
-    with zipfile.ZipFile(ov_path, "r") as zf:
-        assert set(zf.namelist()) == {"meta.json", "data.csv"}
 
 
 def test_project_invalid_file_raises(tmp_path):

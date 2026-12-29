@@ -210,29 +210,37 @@ def fit_ols(df, args):
     if len(x_names) != len(set(x_names)):
         raise ValueError("Há regressores repetidos na equação.")
 
-    y_s = evaluate(dep, df).rename(dep)
-    data_cols = [y_s]
-    x_cols = []
-    for r in x_names:
-        s = evaluate(r, df).rename(r)
-        data_cols.append(s)
-        x_cols.append(r)
+    y_arr = evaluate(dep, df).to_numpy(dtype=np.float64, copy=False)
+    x_arrays = [evaluate(r, df).to_numpy(dtype=np.float64, copy=False) for r in x_names]
 
-    full = pd.concat(data_cols, axis=1)
-    mask = full.notna().all(axis=1).to_numpy()
+    mask = np.isfinite(y_arr)
+    for arr in x_arrays:
+        mask &= np.isfinite(arr)
+
     gaps = _has_gaps(mask)
-    sub = full[mask]
-    if len(sub) < len(x_names) + (2 if has_const else 1):
+    nobs = int(np.count_nonzero(mask))
+    if nobs < len(x_names) + (2 if has_const else 1):
         raise ValueError("Poucas observações válidas para estimar o modelo.")
 
-    y = sub.iloc[:, 0]
-    X = sub.iloc[:, 1:] if x_cols else pd.DataFrame(index=sub.index)
-    if has_const:
-        X = sm.add_constant(X, has_constant="add")
+    y_clean = np.ascontiguousarray(y_arr[mask], dtype=np.float64)
+    idx_clean = df.index[mask]
 
-    model = sm.OLS(y, X)
+    cols = []
+    col_names = []
+    if has_const:
+        cols.append(np.ones(nobs, dtype=np.float64))
+        col_names.append("const")
+    for r, arr in zip(x_names, x_arrays):
+        cols.append(arr[mask])
+        col_names.append(r)
+
+    X_arr = np.ascontiguousarray(np.column_stack(cols), dtype=np.float64)
+    y_s = pd.Series(y_clean, index=idx_clean, name=dep, copy=False)
+    X_df = pd.DataFrame(X_arr, index=idx_clean, columns=col_names, copy=False)
+
+    model = sm.OLS(y_s, X_df)
     if cov_type == "HAC":
-        maxlags = max(1, int(np.floor(4 * (len(sub) / 100) ** (2 / 9))))
+        maxlags = max(1, int(np.floor(4 * (nobs / 100) ** (2 / 9))))
         res = model.fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
     else:
         res = model.fit(cov_type=cov_type)
