@@ -1,6 +1,6 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.6.1**.
+Programa de econometria de código aberto (GPL-3). Versão **0.6.2**.
 
 Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels, Linearmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
@@ -79,6 +79,14 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 - **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são preservadas para uso como identificador de unidade (`id`) em painel.
 - **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
 
+## Novidades da 0.6.2
+
+- **Otimização de desempenho e memória:** modo compacto automático para `EquationResult` em bases com `>= 50.000` observações, omitindo vetores completos (`y`, ajustado, resíduo e matriz `X`) no `meta.json` e reduzindo drasticamente o tamanho do `.ov` e o tempo de leitura/escrita.
+- **I/O `.ov` otimizado:** gravação de `data.csv` via arquivo temporário em disco antes de empacotar no ZIP com escrita atômica e JSON compacto (`separators=(",", ":")`), mantendo total segurança (sem `pickle`).
+- **Interface não bloqueante:** abertura e salvamento de projetos `.ov` em segundo plano via `QThread`.
+- **Benchmark integrado:** adicionado `openviews.benchmark_openviews` para medir tempo e uso de memória em bases de 100k, 1M e 5M de linhas.
+  - Em testes no macOS (Apple M2): `engine_run` em **0,0155 s** (100k), **0,1029 s** (1M) e **0,4975 s** (5M); `.ov` em 100k com **5,30 MB** (escrita em 1,38 s e leitura em 0,01 s) e em 1M com **52,98 MB** (leitura em 0,086 s).
+
 ## Novidades da 0.6.1
 
 - Atualização do texto de ajuda (`help`) com os detalhes de erros padrão e restrição de constante no `--fd`.
@@ -110,7 +118,7 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 
 - Abrir arquivos `.wf1` do EViews
 
-## Testes
+## Testes e Benchmark
 
 ```bash
 pip install pytest
@@ -121,6 +129,12 @@ Com `uv`:
 
 ```bash
 ~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q
+```
+
+Para rodar o benchmark de desempenho (100k, 1M e 5M de linhas):
+
+```bash
+~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt python -m openviews.benchmark_openviews --max-ov-rows 1000000 --output bench_v062.json
 ```
 
 ## Licença
