@@ -1,6 +1,6 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.6.2**.
+Programa de econometria de código aberto (GPL-3). Versão **0.7.0**.
 
 Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels, Linearmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
@@ -20,7 +20,10 @@ Precisa do Python 3.10 ou mais novo ([https://www.python.org](https://www.python
 Vá em **Arquivo > Carregar dados de exemplo** (dados fictícios) e digite na barra de comandos:
 
 ```text
+smpl 2016m1 2023m12
 ls consumo c renda juros
+ls consumo c @trend @seas(1) @seas(2) @seas(3)
+ls consumo c renda juros --wls peso
 ls consumo c renda juros --white
 ls consumo c renda juros --nw
 adf renda
@@ -33,6 +36,7 @@ fevd consumo renda juros 1 10
 granger consumo renda 4
 genr lr = log(renda)
 plot consumo renda
+smpl all
 ```
 
 Para **Dados em painel**, abra um arquivo com colunas de unidade e tempo (ex.: `municipio` e `ano`) e execute:
@@ -50,13 +54,15 @@ hausman
 
 | Comando | Descrição |
 | :--- | :--- |
+| `smpl [início fim \| all]` | Define ou exibe a amostra ativa (datas como `2010`, `2010m3`, `2010q2`, `2010-03`, `2010-03-15` ou posições inteiras a partir de `1`) |
 | `ls y c x1 x2` | Regressão por MQO (`c` = constante) |
+| `ls y c x1 x2 --wls w` | MQO ponderado (WLS) com pesos positivos `w` (diagnósticos usam resíduos ponderados; não combina com `--white`/`--nw`) |
 | `ls y c x1 x2 --white` | MQO com erros padrão robustos de White (HC1) |
 | `ls y c x1 x2 --nw` | MQO com erros padrão Newey-West (HAC) |
 | `panelset id tempo` | Define e valida a estrutura do painel (balanceado/desbalanceado, duplicatas) |
 | `panel y [c] x1 x2 [--met] [--se]` | Estima painel (`--pooled`, `--fe`, `--fe_time`, `--fe_both`, `--re`, `--fd`) e erros (`--unadjusted`, `--robust`, `--cluster_entity`, `--cluster_time`, `--cluster_both`) |
 | `hausman` | Teste de Hausman (Efeitos Fixos vs. Efeitos Aleatórios) sobre a última estimação de painel |
-| `genr z = expressão` | Cria uma nova série transformada |
+| `genr z = expressão` | Cria uma nova série transformada sobre a base completa |
 | `adf x [n\|c\|ct]` | Teste de raiz unitária de Dickey-Fuller Aumentado |
 | `coint y x1 [x2 ...] [c\|ct]` | Teste de cointegração de Engle-Granger |
 | `arima y p d q [h]` | Modelo ARIMA(p,d,q) com previsão de `h` passos (padrão: 12), IC 95% e gráfico |
@@ -71,15 +77,22 @@ hausman
 | `scat x y` | Gráfico de dispersão |
 | `help` | Exibe a ajuda rápida |
 
-Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs( )`, `d( )`, `dlog( )` e defasagens como `x(-1)`.
+Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs( )`, `d( )`, `dlog( )`, defasagens como `x(-1)`, `@trend` e `@seas(k)` (mensal `1..12` ou trimestral `1..4`). Expressões e defasagens são avaliadas sobre a base completa antes do recorte da amostra `smpl`.
 
 ## Seus dados e projetos
 
-- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, abas de resultados em texto, equações estruturadas, especificações e resultados de painel e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
+- **Projetos OpenViews (`.ov`):** salva e reabre a sessão inteira (base de dados, séries criadas com `genr`, amostra ativa `smpl` com validação na leitura, abas de resultados em texto, equações estruturadas, especificações e resultados de painel e histórico de comandos) em um único arquivo ZIP seguro (`data.csv` + `meta.json`). Use **Salvar** na barra de ferramentas (`Ctrl+S` / `Cmd+S`) ou **Abrir** (`Ctrl+O` / `Cmd+O`).
 - **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são preservadas para uso como identificador de unidade (`id`) em painel.
 - **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
 
+## Novidades da versão 0.7.0
+
+- **Comando `smpl`:** recorte de amostra por data ou posição inteira, exibido na barra de status e no rótulo `Amostra:` da equação, com persistência validada no `.ov` (fallback silencioso para `"all"` se inválido). Expressões e defasagens continuam sendo avaliadas na base completa antes do recorte.
+- **Tendência e sazonais em expressões:** suporte seguro no AST de `expr.py` a `@trend` e `@seas(k)` (mensal e trimestral), tanto em `genr` quanto direto em `ls`.
+- **MQO ponderado (WLS):** opção `--wls w` em `ls` com validação de pesos estritamente positivos, bloqueio de combinação com `--white`/`--nw`, indicação do método no resultado e aviso explícito de que os diagnósticos usam os resíduos ponderados.
+
 ## Novidades da versão 0.6.3
+
 - Correção de compatibilidade no Windows: `benchmark_openviews.py` agora usa `psutil` como alternativa quando `resource` não está disponível.
 - Proteção contra arquivos `.ov` excessivamente grandes ou bombas de zip em `project.load_project` (`MAX_CSV_BYTES`, `MAX_META_BYTES`, checagem de razão de compressão e leitura limitada por `LimitedReader`).
 - Remoção do código morto `openviews/models.py`.
@@ -134,13 +147,13 @@ python -m pytest
 Com `uv`:
 
 ```bash
-~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q
+uv run python -m pytest -q
 ```
 
 Para rodar o benchmark de desempenho (100k, 1M e 5M de linhas):
 
 ```bash
-~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt python -m openviews.benchmark_openviews --max-ov-rows 1000000 --output bench_v062.json
+~/.local/bin/uv run --python 3.12 --with-requirements requirements.txt python -m openviews.benchmark_openviews --max-ov-rows 1000000 --output bench_v070.json
 ```
 
 ## Licença

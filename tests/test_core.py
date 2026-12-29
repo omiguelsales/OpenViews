@@ -1,3 +1,4 @@
+import json
 import zipfile
 
 from linearmodels.panel import FirstDifferenceOLS, PanelOLS, PooledOLS, RandomEffects
@@ -38,10 +39,11 @@ def panel_df():
 
 
 def test_ols_matches_matrix_formula(df):
-    res, dep, regs, cov_type, gaps = engine.fit_ols(df, ["y", "c", "x", "z"])
+    res, dep, regs, cov_type, gaps, w_name = engine.fit_ols(df, ["y", "c", "x", "z"])
     assert dep == "y"
     assert regs == ["c", "x", "z"]
     assert cov_type == "nonrobust"
+    assert w_name is None
     assert not gaps
 
     X = np.column_stack([np.ones(len(df)), df.x, df.z])
@@ -54,7 +56,7 @@ def test_ols_matches_matrix_formula(df):
 
 
 def test_ols_with_expressions_matches_manual(df):
-    res, dep, regs, _, gaps = engine.fit_ols(df, ["d(y)", "c", "d(x)", "z(-1)"])
+    res, dep, regs, _, gaps, _ = engine.fit_ols(df, ["d(y)", "c", "d(x)", "z(-1)"])
     assert dep == "d(y)"
     assert regs == ["c", "d(x)", "z(-1)"]
     assert not gaps
@@ -66,6 +68,147 @@ def test_ols_with_expressions_matches_manual(df):
     X = np.column_stack([np.ones(len(dy)), dx, z_lag])
     beta = np.linalg.solve(X.T @ X, X.T @ dy)
     np.testing.assert_allclose(res.params.to_numpy(), beta)
+
+
+def test_wls_matches_manual_and_errors(df):
+    rng = np.random.default_rng(99)
+    w = rng.uniform(0.5, 3.0, size=len(df))
+    work = df.copy()
+    work["w"] = w
+
+    kind, _, eq = engine.run(work, "ls y c x z --wls w")
+    assert kind == "equation"
+    assert "MQO ponderado (pesos: w)" in eq.summary_text()
+    assert "PONDERADOS" in eq.summary_text()
+
+    X = np.column_stack([np.ones(len(work)), work["x"].to_numpy(), work["z"].to_numpy()])
+    y = work["y"].to_numpy()
+    W = np.diag(w)
+    XtWX_inv = np.linalg.inv(X.T @ W @ X)
+    beta_manual = XtWX_inv @ (X.T @ W @ y)
+    resid_manual = y - X @ beta_manual
+    s2 = (resid_manual.T @ W @ resid_manual) / (len(y) - X.shape[1])
+    se_manual = np.sqrt(np.diag(s2 * XtWX_inv))
+
+    np.testing.assert_allclose(eq.params, beta_manual, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(eq.bse, se_manual, rtol=1e-7, atol=1e-7)
+
+    with pytest.raises(ValueError, match="não pode ser combinada"):
+        engine.run(work, "ls y c x z --wls w --white")
+
+    bad_zero = work.copy()
+    bad_zero.loc[0, "w"] = 0.0
+    with pytest.raises(ValueError, match="estritamente positivos"):
+        engine.run(bad_zero, "ls y c x z --wls w")
+
+    bad_neg = work.copy()
+    bad_neg.loc[0, "w"] = -1.0
+    with pytest.raises(ValueError, match="estritamente positivos"):
+        engine.run(bad_neg, "ls y c x z --wls w")
+
+    bad_nan = work.copy()
+    bad_nan.loc[0, "w"] = np.nan
+    with pytest.raises(ValueError, match="NaN"):
+        engine.run(bad_nan, "ls y c x z --wls w")
+
+
+def test_trend_and_seas_expressions():
+    idx_m = pd.date_range("2020-01-01", periods=12, freq="MS")
+    df_m = pd.DataFrame({"y": np.arange(12, dtype=float)}, index=idx_m)
+    trend_m = evaluate("@trend", df_m)
+    np.testing.assert_allclose(trend_m.to_numpy(), np.arange(12, dtype=float))
+    s1 = evaluate("@seas(1)", df_m)
+    assert s1.iloc[0] == 1.0 and s1.iloc[1:].sum() == 0.0
+    s12 = evaluate("@seas(12)", df_m)
+    assert s12.iloc[11] == 1.0 and s12.iloc[:11].sum() == 0.0
+
+    idx_q = pd.date_range("2020-01-01", periods=8, freq="QS")
+    df_q = pd.DataFrame({"y": np.arange(8, dtype=float)}, index=idx_q)
+    q2 = evaluate("@seas(2)", df_q)
+    assert list(q2.to_numpy()) == [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+    df_int = pd.DataFrame({"y": np.arange(6, dtype=float)})
+    with pytest.raises(ValueError, match="índice de datas"):
+        evaluate("@seas(1)", df_int)
+
+    with pytest.raises(ValueError, match="não permitida"):
+        evaluate("@foo", df_m)
+
+    kind, _, eq = engine.run(df_m, "ls y c @trend @seas(1) @seas(2)")
+    assert kind == "equation"
+    assert eq.nobs == 12
+
+
+def test_smpl_monthly_quarterly_annual_integer_and_lag_edge(tmp_path):
+    # Inteiro
+    rng = np.random.default_rng(17)
+    df_int = pd.DataFrame({
+        "y": rng.normal(0, 1, 30),
+        "x": rng.normal(0, 1, 30),
+    })
+    _, _, spec_pos = engine.run(df_int, "smpl 5 20")
+    eq_sub = engine.run(df_int, "ls y c x", sample=spec_pos)[2]
+    assert eq_sub.nobs == 16
+    assert "obs 5 a 20" in eq_sub.summary_text()
+
+    # Mensal + defasagem na borda avaliada na base completa
+    idx_m = pd.date_range("2020-01-01", periods=12, freq="MS", name="data")
+    y_m = np.arange(1, 13, dtype=float) * 2.0
+    x_m = np.arange(10, 22, dtype=float)
+    df_m = pd.DataFrame({"y": y_m, "x": x_m}, index=idx_m)
+
+    _, _, spec_m = engine.run(df_m, "smpl 2020m3 2020m6", sample=engine.default_sample())
+    eq_m = engine.run(df_m, "ls y c x(-1)", sample=spec_m)[2]
+    assert eq_m.nobs == 4
+    # Confere manualmente a primeira linha (2020-03 usa x de 2020-02, índice 1)
+    manual_df = pd.DataFrame(
+        {"y": y_m, "x_lag1": pd.Series(x_m).shift(1).to_numpy()},
+        index=idx_m,
+    ).loc["2020-03-01":"2020-06-01"]
+    X_man = sm.add_constant(manual_df["x_lag1"])
+    ref_m = sm.OLS(manual_df["y"], X_man).fit()
+    np.testing.assert_allclose(eq_m.params, ref_m.params.to_numpy())
+
+    # Trimestral
+    idx_q = pd.date_range("2020-01-01", periods=8, freq="QS", name="data")
+    df_q = pd.DataFrame({"y": np.arange(8, dtype=float), "x": np.linspace(1, 8, 8)}, index=idx_q)
+    _, _, spec_q = engine.run(df_q, "smpl 2020q2 2021q1")
+    eq_q = engine.run(df_q, "ls y c x", sample=spec_q)[2]
+    assert eq_q.nobs == 4
+
+    # Anual
+    idx_a = pd.date_range("2015-01-01", periods=10, freq="YS", name="data")
+    df_a = pd.DataFrame({"y": np.arange(10, dtype=float), "x": np.arange(10, dtype=float) * 1.5}, index=idx_a)
+    _, _, spec_a = engine.run(df_a, "smpl 2017 2021")
+    eq_a = engine.run(df_a, "ls y c x", sample=spec_a)[2]
+    assert eq_a.nobs == 5
+
+    # smpl all
+    _, _, spec_all = engine.run(df_m, "smpl all")
+    assert spec_all == {"mode": "all"}
+
+    # Erros claros
+    with pytest.raises(ValueError, match="posterior"):
+        engine.run(df_m, "smpl 2020m8 2020m3")
+    with pytest.raises(ValueError, match="fora do intervalo"):
+        engine.run(df_m, "smpl 2030m1 2030m3")
+
+    # Ida e volta no .ov (válido e inválido)
+    ov_path = tmp_path / "amostra.ov"
+    project.save_project(ov_path, df_m, sample_spec=spec_m)
+    _, _, _, meta = project.load_project(ov_path)
+    assert meta["sample_spec"] == spec_m
+
+    bad_ov = tmp_path / "amostra_invalida.ov"
+    project.save_project(bad_ov, df_m)
+    tmp_bad = tmp_path / "bad_meta.ov"
+    with zipfile.ZipFile(bad_ov, "r") as zin, zipfile.ZipFile(tmp_bad, "w") as zout:
+        meta_corrupt = json.loads(zin.read("meta.json").decode("utf-8"))
+        meta_corrupt["sample_spec"] = {"mode": "pos", "start_pos": -5, "end_pos": 2}
+        zout.writestr("meta.json", json.dumps(meta_corrupt))
+        zout.writestr("data.csv", zin.read("data.csv"))
+    _, _, _, meta_loaded = project.load_project(tmp_bad)
+    assert meta_loaded["sample_spec"] is None
 
 
 def test_robust_ols(df):
@@ -94,7 +237,7 @@ def test_robust_ols(df):
 
 
 def test_newey_west_matches_manual(df):
-    res, _, _, cov_type, _ = engine.fit_ols(df, ["y", "c", "x", "z", "--nw"])
+    res, _, _, cov_type, _, _ = engine.fit_ols(df, ["y", "c", "x", "z", "--nw"])
     assert cov_type == "HAC"
 
     X = np.column_stack([np.ones(len(df)), df.x.to_numpy(), df.z.to_numpy()])
@@ -152,9 +295,13 @@ def test_equation_diagnostics_forecast_and_wald(df):
 
 
 def test_equation_compact_mode(df):
-    res, dep, regs, cov_type, gaps = engine.fit_ols(df, ["y", "c", "x", "z"])
-    eq_full = EquationResult.from_statsmodels(res, dep, regs, cov_type, gaps, compact_threshold=10_000)
-    eq_compact = EquationResult.from_statsmodels(res, dep, regs, cov_type, gaps, compact_threshold=10)
+    res, dep, regs, cov_type, gaps, w_name = engine.fit_ols(df, ["y", "c", "x", "z"])
+    eq_full = EquationResult.from_statsmodels(
+        res, dep, regs, cov_type, gaps, compact_threshold=10_000, weights_name=w_name
+    )
+    eq_compact = EquationResult.from_statsmodels(
+        res, dep, regs, cov_type, gaps, compact_threshold=10, weights_name=w_name
+    )
 
     assert eq_compact.extra.get("compact") is True
     assert eq_compact.y_actual == []
@@ -419,7 +566,7 @@ def test_commands(df):
     for line in ["help", "stats y x", "corr y x z", "adf y", "adf y ct"]:
         assert engine.run(df, line)[2]
     help_text = engine.run(df, "help")[2]
-    for token in ("panelset", "panel", "hausman", "--cluster_entity", "--fd"):
+    for token in ("panelset", "panel", "hausman", "--cluster_entity", "--fd", "smpl", "@trend", "@seas", "--wls"):
         assert token in help_text
     assert "w" in engine.run(df, "genr w = x^2")[2].columns
     with pytest.raises(ValueError):
@@ -503,6 +650,7 @@ def test_project_invalid_file_raises(tmp_path):
     with pytest.raises(ValueError, match="incompleto"):
         project.load_project(incomplete)
 
+
 def test_project_rejects_oversized_csv_in_zip(tmp_path):
     ov_path = tmp_path / "bomba.ov"
     meta = (
@@ -510,7 +658,6 @@ def test_project_rejects_oversized_csv_in_zip(tmp_path):
         '"index_type":"range","index_name":null,"columns":["a"],'
         '"string_columns":[],"results":[],"equations":[],"history":[]}'
     )
-    # CSV altamente compressível (~100 KB descomprimido, muito menor comprimido)
     huge_csv = "a\n" + ("0\n" * 50_000)
 
     with zipfile.ZipFile(ov_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
