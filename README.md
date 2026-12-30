@@ -1,6 +1,6 @@
 # OpenViews
 
-Programa de econometria de código aberto (GPL-3). Versão **0.7.0**.
+Programa de econometria de código aberto (GPL-3). Versão **0.7.1**.
 
 Interface desktop inspirada no EViews, feita em Python com PySide6, Pandas, NumPy, Statsmodels, Linearmodels e Matplotlib. Suporta projetos próprios (`.ov`), arquivos CSV (padrão brasileiro e americano), Excel (`.xlsx`/`.xlsm`) e importação direta de séries do Banco Central do Brasil (API SGS).
 
@@ -85,6 +85,10 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 - **Dados tabulares:** CSV (padrão brasileiro ou americano) e Excel, com uma série por coluna e os nomes na primeira linha. Se houver datas, deixe na primeira coluna (`01/03/2024` ou `2024-03-01`). Colunas de texto são preservadas para uso como identificador de unidade (`id`) em painel.
 - **Banco Central (SGS):** ao importar pelo código da série (ex.: `433` para IPCA mensal), as séries são juntadas automaticamente pela data.
 
+## Novidades da versão 0.7.1
+
+- **Validação numérica independente:** bases fixas em `tests/validation/dados_validacao.csv` e `tests/validation/painel_validacao.csv`, suíte em NumPy/SciPy (`tests/validation/test_numpy_independente.py`) e comparação condicional com R (`validation/gerar_referencias.R` e `tests/validation/test_referencias_R.py`).
+
 ## Novidades da versão 0.7.0
 
 - **Comando `smpl`:** recorte de amostra por data ou posição inteira, exibido na barra de status e no rótulo `Amostra:` da equação, com persistência validada no `.ov` (fallback silencioso para `"all"` se inválido). Expressões e defasagens continuam sendo avaliadas na base completa antes do recorte.
@@ -136,6 +140,25 @@ Nas expressões você pode usar `+ - * / ^`, `log( )`, `exp( )`, `sqrt( )`, `abs
 ## O que ainda não tem
 
 - Abrir arquivos `.wf1` do EViews
+
+## Validação
+
+| Item validado | Contra o quê | Tolerância |
+| :--- | :--- | :--- |
+| MQO (coef., EP, t, R², R² aj., SQR, DW) | NumPy matricial (`test_numpy_independente.py`) e R `lm` | `1e-8` (NumPy) / `1e-6` (R) |
+| White HC1 (`--white`) | NumPy matricial e R `sandwich::vcovHC(..., type="HC1")` | `1e-8` / `1e-6` |
+| Newey-West (`--nw`) | NumPy Bartlett (`L = floor(4*(n/100)^(2/9))`); R com tolerância documentada | `1e-8` / `5e-2` |
+| WLS (`--wls`) | NumPy ponderado e R `lm(..., weights=w)` | `1e-8` / `1e-6` |
+| AIC, BIC (Schwarz), HQIC | Fórmula EViews (divididos por `n`) | `1e-8` |
+| Painel FE within + cluster | NumPy within e R `plm::vcovHC` | `1e-8` (within) / `5e-2` (R) |
+| Hausman | Qui-quadrado/p-valor em SciPy e R `plm::phtest` | `1e-4` (texto) / `1e-6` (R) |
+| ADF (1 defasagem, constante) | `statsmodels.adfuller` vs. NumPy e R `urca::ur.df` | `1e-8` / `1e-6` |
+
+Para gerar as referências em R (requer `sandwich`, `lmtest`, `plm` e `urca`):
+
+```bash
+Rscript validation/gerar_referencias.R
+```
 
 ## Testes e Benchmark
 
